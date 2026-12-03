@@ -18,6 +18,9 @@ export const COINS = {
   quarter: { label: "Quarter", diaIn: 0.955 },
 };
 
+// Coins an instructor can lay on the board beside the target as a size reference.
+export const COIN_SIZES = { quarter: 0.955, dime: 0.705, nickel: 0.835, penny: 0.75 };
+
 export const CALIBERS = [
   { id: "22lr", label: ".22 LR", diaIn: 0.223 },
   { id: "9mm", label: "9mm", diaIn: 0.355 },
@@ -594,18 +597,38 @@ export function analyze(img, opts) {
 
   // Scale
   const holePpi = singles.length ? median(singles.map((b) => b.eqDia)) / holeIn : null;
+  // the usual scale: clean holes, or the sheet size when holes are torn together
+  let basePpi = null, baseSource = null;
+  // The sheet size is geometry, so when holes and sheet disagree by more than 6% the sheet wins.
+  const holesAgree = !sheetPpi || !holePpi || Math.abs(holePpi - sheetPpi) / sheetPpi <= 0.06;
+  if (holePpi && (singles.length >= 3 || !sheetPpi) && holesAgree) { basePpi = holePpi; baseSource = "holes"; }
+  else if (sheetPpi) { basePpi = sheetPpi; baseSource = "sheet"; }
+  // a coin on the board, measured in the same squared-up plane as the sheet
+  let coin = null;
+  if (opts.coin && COIN_SIZES[opts.coin]) {
+    coin = measureCoin(img, corners, colors, outW, outH, COIN_SIZES[opts.coin]);
+    if (coin) {
+      coin.type = opts.coin;
+      if (basePpi) {
+        coin.diffPct = ((coin.ppi - basePpi) / basePpi) * 100;
+        if (Math.abs(coin.diffPct) > 12)
+          warnings.push(`The coin measures ${Math.abs(coin.diffPct).toFixed(0)}% off from the ${baseSource === "holes" ? "holes" : "sheet size"}. Is it really a ${opts.coin}, lying flat on the board?`);
+      }
+    } else warnings.push(`No ${opts.coin} found on the board. Lay it flat on the colored board, about an inch from the paper.`);
+  }
   let ppi = null, scaleSource = null;
   if (opts.forcePpi) { ppi = opts.forcePpi; scaleSource = "manual"; }
-  else if (holePpi && (singles.length >= 3 || !sheetPpi)) { ppi = holePpi; scaleSource = "holes"; }
-  else if (sheetPpi) { ppi = sheetPpi; scaleSource = "sheet"; }
+  else if (opts.scaleFrom === "coin" && coin) { ppi = coin.ppi; scaleSource = "coin"; }
+  else if (basePpi) { ppi = basePpi; scaleSource = baseSource; }
+  else if (coin) { ppi = coin.ppi; scaleSource = "coin"; }
   if (holePpi && sheetPpi && !opts.forcePpi) {
     const diff = Math.abs(holePpi - sheetPpi) / sheetPpi;
     if (diff > 0.06)
-      warnings.push(`Hole size and sheet size disagree on the scale by ${(diff * 100).toFixed(0)}%. Check the caliber and the sheet size.`);
+      warnings.push(`Hole size and sheet size disagree on the scale by ${(diff * 100).toFixed(0)}%, so the sheet size is used. Check the caliber and the sheet size.`);
   }
   if (!ppi) {
     warnings.push("No clean single hole to set the scale from. Pick the sheet size or set the scale by hand.");
-    return { ok: true, stage: "scale", rect, corners, colors, warnings, groups: [], ppi: null, scaleSource: null, holeIn, singles: 0 };
+    return { ok: true, stage: "scale", rect, corners, colors, warnings, groups: [], ppi: null, scaleSource: null, holeIn, singles: 0, coin, basePpi, baseSource };
   }
   if (scaleSource === "holes" && singles.length < 3)
     warnings.push(`Scale is from ${singles.length} clean hole${singles.length === 1 ? "" : "s"}. Check it against a known size if you can.`);
@@ -677,7 +700,7 @@ export function analyze(img, opts) {
 
   return {
     ok: true, stage: "done", rect, corners, colors, warnings, groups, ppi, scaleSource,
-    holePpi, sheetPpi, holeIn, singles: singles.length, rPx, bulls: bulls.length,
+    holePpi, sheetPpi, holeIn, singles: singles.length, rPx, bulls: bulls.length, coin, basePpi, baseSource,
   };
 }
 
@@ -730,4 +753,116 @@ function findBulls(rect, colors, ppi, holeMask) {
 // Convert a group's markers (rectified pixels) to inches and measure.
 export function measureGroup(shotsPx, ppi, holeIn) {
   return groupMetrics(shotsPx.map((s) => ({ x: s.x / ppi, y: s.y / ppi })), holeIn);
+}
+
+
+// ---------------------------------------------------------------- coin on the board
+
+// Finds a round, non-board object beside the sheet (not touching it), traces
+// its edge in the full photo, maps the edge into the squared-up sheet plane and
+// fits a circle there. Returns { ppi, dPx, rms, outline } or null.
+function measureCoin(img, corners, colors, outW, outH, diaIn) {
+  const { img: sm, k } = downscale(img, 900);
+  const { width: w, height: h, data } = sm;
+  const T = cdist(colors.paper, colors.backer) * 0.5;
+  const mask = new Uint8Array(w * h);
+  for (let i = 0, p = 0; i < w * h; i++, p += 4) if (cdist(ycc(data[p], data[p + 1], data[p + 2]), colors.backer) > T) mask[i] = 1;
+  const quad = corners.map((c) => [c[0] * k, c[1] * k]);
+  const inside = (x, y) => { // point in the sheet outline
+    let c = false;
+    for (let i = 0, j = 3; i < 4; j = i++) {
+      const [xi, yi] = quad[i], [xj, yj] = quad[j];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c;
+    }
+    return c;
+  };
+  const label = new Int32Array(w * h).fill(-1), stack = new Int32Array(w * h);
+  let best = null;
+  for (let i = 0; i < w * h; i++) {
+    if (!mask[i] || label[i] !== -1) continue;
+    let sp = 0, n = 0, sx = 0, sy = 0, minX = w, maxX = 0, minY = h, maxY = 0;
+    const px = [];
+    stack[sp++] = i; label[i] = 1;
+    while (sp) {
+      const q = stack[--sp], x = q % w, y = (q / w) | 0;
+      n++; sx += x; sy += y; px.push(q);
+      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (x > 0 && mask[q - 1] && label[q - 1] === -1) { label[q - 1] = 1; stack[sp++] = q - 1; }
+      if (x < w - 1 && mask[q + 1] && label[q + 1] === -1) { label[q + 1] = 1; stack[sp++] = q + 1; }
+      if (y > 0 && mask[q - w] && label[q - w] === -1) { label[q - w] = 1; stack[sp++] = q - w; }
+      if (y < h - 1 && mask[q + w] && label[q + w] === -1) { label[q + w] = 1; stack[sp++] = q + w; }
+    }
+    if (n < 80 || n > w * h * 0.06) continue;
+    if (minX <= 1 || minY <= 1 || maxX >= w - 2 || maxY >= h - 2) continue; // cut off by the photo edge
+    const cx = sx / n, cy = sy / n;
+    if (inside(cx, cy)) continue; // on the sheet: a hole, print, or the sheet itself
+    let xx = 0, yy = 0, xy = 0;
+    for (const q of px) { const dx = (q % w) - cx, dy = ((q / w) | 0) - cy; xx += dx * dx; yy += dy * dy; xy += dx * dy; }
+    xx /= n; yy /= n; xy /= n;
+    const tr = xx + yy, det = xx * yy - xy * xy, disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+    const a = 2 * Math.sqrt(tr / 2 + disc), b = 2 * Math.sqrt(Math.max(1e-6, tr / 2 - disc));
+    const fill = n / (Math.PI * a * b);
+    if (fill < 0.9 || fill > 1.1 || b / a < 0.45) continue; // a solid round (or tilted-round) shape
+    if (!best || n > best.n) best = { n, cx, cy, minX, maxX, minY, maxY };
+  }
+  if (!best) return null;
+
+  // trace the edge in the full-resolution photo
+  const pad = 6 / k;
+  const x0 = Math.max(0, Math.floor(best.minX / k - pad)), x1 = Math.min(img.width - 1, Math.ceil((best.maxX + 1) / k + pad));
+  const y0 = Math.max(0, Math.floor(best.minY / k - pad)), y1 = Math.min(img.height - 1, Math.ceil((best.maxY + 1) / k + pad));
+  const gw = x1 - x0 + 1, gh = y1 - y0 + 1, W = img.width, D = img.data;
+  const m = new Uint8Array(gw * gh);
+  for (let y = 0; y < gh; y++)
+    for (let x = 0; x < gw; x++) {
+      const p = ((y + y0) * W + (x + x0)) * 4;
+      if (cdist(ycc(D[p], D[p + 1], D[p + 2]), colors.backer) > T) m[y * gw + x] = 1;
+    }
+  // keep only the coin's own region (the one under its center)
+  const seed = Math.round(best.cy / k - y0) * gw + Math.round(best.cx / k - x0);
+  if (!m[seed]) return null;
+  const keep = new Uint8Array(gw * gh), st = [seed];
+  keep[seed] = 1;
+  while (st.length) {
+    const q = st.pop(), x = q % gw, y = (q / gw) | 0;
+    for (const nq of [x > 0 ? q - 1 : -1, x < gw - 1 ? q + 1 : -1, y > 0 ? q - gw : -1, y < gh - 1 ? q + gw : -1])
+      if (nq >= 0 && m[nq] && !keep[nq]) { keep[nq] = 1; st.push(nq); }
+  }
+  // edge pixels of the coin
+  const pcx = best.cx / k, pcy = best.cy / k;
+  const edge = [];
+  for (let y = 0; y < gh; y++)
+    for (let x = 0; x < gw; x++) {
+      const q = y * gw + x;
+      if (!keep[q]) continue;
+      if (x === 0 || y === 0 || x === gw - 1 || y === gh - 1 || !keep[q - 1] || !keep[q + 1] || !keep[q - gw] || !keep[q + gw]) {
+        let X = x + x0 + 0.5, Y = y + y0 + 0.5;
+        const dx = X - pcx, dy = Y - pcy, L = Math.hypot(dx, dy) || 1;
+        X += (0.5 * dx) / L; Y += (0.5 * dy) / L; // from pixel center out to the pixel's edge
+        edge.push([X, Y, L]);
+      }
+    }
+  if (edge.length < 30) return null;
+  // inner edges (around glare or lettering) sit well inside the rim; drop them
+  const far = median(edge.map((e) => e[2]));
+  const rim = edge.filter((e) => e[2] > far * 0.8);
+
+  // map the rim into the squared-up sheet and fit a circle (least squares)
+  const H = homography(corners, [[0, 0], [outW, 0], [outW, outH], [0, outH]]);
+  const pts = rim.map(([x, y]) => applyH(H, x, y));
+  let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sz = 0, sxz = 0, syz = 0;
+  for (const [x, y] of pts) { const z = x * x + y * y; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; sz += z; sxz += x * z; syz += y * z; }
+  const n = pts.length;
+  const sol = solve([[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, n]], [-sxz, -syz, -sz]);
+  if (!sol) return null;
+  const [Dc, Ec, Fc] = sol, ccx = -Dc / 2, ccy = -Ec / 2, r = Math.sqrt(Math.max(0, ccx * ccx + ccy * ccy - Fc));
+  let ss = 0;
+  for (const [x, y] of pts) ss += (Math.hypot(x - ccx, y - ccy) - r) ** 2;
+  const rms = Math.sqrt(ss / n);
+  if (!(r > 3) || rms / r > 0.04) return null; // not a clean circle: touching something, or not a coin
+  // outline back in the photo, for showing the instructor what was found
+  const Hb = homography([[0, 0], [outW, 0], [outW, outH], [0, outH]], corners);
+  const outline = [];
+  for (let i = 0; i < 48; i++) { const t = (i / 48) * Math.PI * 2; outline.push(applyH(Hb, ccx + r * Math.cos(t), ccy + r * Math.sin(t))); }
+  return { ppi: (2 * r) / diaIn, dPx: 2 * r, rms, outline, photo: { x: pcx, y: pcy } };
 }

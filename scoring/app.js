@@ -1,5 +1,5 @@
 import * as St from "./store.js";
-import { CALIBERS, COINS, measureGroup, analyze as analyzeHere } from "./engine.js";
+import { CALIBERS, COINS, COIN_SIZES, measureGroup, analyze as analyzeHere } from "./engine.js";
 import * as RF from "./rosterfmt.js";
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -78,6 +78,9 @@ function sheetChoice() {
   return { id: p.id, w: p.w || 0, h: p.h || 0 };
 }
 const person = (id) => St.data().people[id];
+const COIN_CHOICES = [["quarter", "Quarter"], ["dime", "Dime"], ["nickel", "Nickel"], ["penny", "Penny"], ["", "No coin"]];
+const coinChoice = () => { const c = St.settings().coin; return c === undefined || c === null ? "quarter" : c; };
+const coinName = (id) => (COIN_CHOICES.find((c) => c[0] === id) || ["", "coin"])[1].toLowerCase();
 // Two-tap confirm: the first tap arms the button, a second tap within 3 seconds does it.
 function confirmTap(el, label) {
   if (el.dataset.armed === "1") return true;
@@ -409,13 +412,15 @@ function viewGroupScoring(ev, d) {
     <label class="f"><span>Caliber</span><select id="calSel">${CALIBERS.map((c) => `<option value="${c.id}" ${c.id === cal.id ? "selected" : ""}>${c.label}</option>`).join("")}</select></label>
     <label class="f"><span>Target sheet size</span><select id="sheetSel">${SHEETS.map((s) => `<option value="${s.id}" ${s.id === sh.id ? "selected" : ""}>${s.label}</option>`).join("")}</select></label></div>
     ${sh.id === "custom" ? `<div class="row"><label class="f"><span>Width (in)</span><input type="number" step="0.01" id="shW" value="${sh.w || ""}"></label><label class="f"><span>Height (in)</span><input type="number" step="0.01" id="shH" value="${sh.h || ""}"></label></div>` : ""}
-    <p class="small muted">The scale comes from the size of clean ${esc(cal.label)} holes. The sheet size is the backup when every hole is torn together, as in a tight dime group.</p>
+    <label class="f"><span>Coin on the board</span><select id="coinSel">${COIN_CHOICES.map(([id, l]) => `<option value="${id}" ${id === coinChoice() ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+    <p class="small muted">The scale comes from the size of clean ${esc(cal.label)} holes, or the sheet size when every hole is torn together. A coin on the board is measured too, so the two can be compared.</p>
   </div>`;
   const a = S.a;
   if (!a) {
     h += `<div class="card"><h2>Take the photo</h2>
       <ol class="steps small"><li>Take the target down and lay it on a <b>bright green or orange board</b>, with board showing on every side.</li>
       <li>Fit the whole sheet in the photo, all four corners. An angle is fine.</li>
+      <li>${coinChoice() ? `Lay a <b>${coinName(coinChoice())}</b> flat on the board, about an inch from the paper.` : "No coin this time: the scale comes from the holes or the sheet size."}</li>
       <li>Good light, no shadow from your phone across the holes.</li></ol>
       <label class="btn primary big block" style="margin-top:12px">Take photo<input type="file" accept="image/*" capture="environment" id="camIn" class="hide"></label>
       <label class="btn block" style="margin-top:8px">Choose a saved photo<input type="file" accept="image/*" id="fileIn" class="hide"></label>
@@ -446,8 +451,8 @@ function viewGroupScoring(ev, d) {
   const is22 = a.calId === "22lr";
   const close = (x) => Math.abs(x) < 0.02;
   const marg = (x) => (x >= 0 ? `${fmt(x, 2)} in to spare` : `over by ${fmt(-x, 2)} in`);
-  const srcText = r.scaleSource === "holes" ? `Scale from ${r.singles} clean ${esc(caliberOf(a.calId).label)} hole${r.singles === 1 ? "" : "s"}`
-    : r.scaleSource === "sheet" ? "Scale from the sheet size (no clean single hole)" : "Scale set by hand";
+  const baseText = r.baseSource === "holes" ? `${r.singles} clean ${esc(caliberOf(a.calId).label)} hole${r.singles === 1 ? "" : "s"}` : r.baseSource === "sheet" ? "the sheet size" : "";
+  const srcText = r.scaleSource === "coin" ? `Scale from the ${esc(coinName(r.coin.type))}` : r.scaleSource === "manual" ? "Scale set by hand" : `Scale from ${baseText}`;
   const L = (x) => LETTERS[a.groups.indexOf(x)] || String(a.groups.indexOf(x) + 1);
   const scored = a.groups.filter((x) => x.shots.length);
   const off = scored.filter((x) => x.shots.length !== N);
@@ -477,14 +482,31 @@ function viewGroupScoring(ev, d) {
       </div>
       ${close(m.dime.marginIn) || close(m.quarter.marginIn) ? '<div class="note warn" style="margin-top:10px">Too close to call from a photo. Check it with a real coin.</div>' : ""}` : ""}` : '<p class="muted">No shots in this group yet. Tap <b>Fix markers</b>, then tap the holes to add them.</p>'}
     <p class="small muted" style="margin-top:10px">${srcText} · ${fmt(r.ppi, 0)} px per inch</p>
+    ${viewCoinCompare(a, r, g, is22)}
     <div style="display:grid;gap:8px">
       <button class="btn primary big block" data-act="saveGroup" ${pid && m && !savedHere ? "" : "disabled"}>${!pid ? "Pick a participant to save" : savedHere ? "Saved for " + esc(pName) + " ✓" : `Save group ${L(g)} for ` + esc(pName)}</button>
       ${pid && scored.length > 1 && unsaved.length > 1 ? `<button class="btn dark block" data-act="saveAll">Save all ${unsaved.length} groups for ${esc(pName)}</button>` : ""}
     </div>
   </div>
   <div class="card"><h2>Whole sheet</h2><p class="small muted">Tap a group to work on it.</p><div class="canvasWrap"><canvas id="overCv"></canvas></div>
+    ${r.coin ? `<div style="display:flex;gap:10px;align-items:center;margin-top:10px"><div class="canvasWrap" style="width:96px;flex:0 0 96px"><canvas id="coinCv"></canvas></div><p class="small muted" style="margin:0">The red ring is where the app found the ${esc(coinName(r.coin.type))}. It should sit right on the coin's edge.</p></div>` : ""}
     <div class="tools"><button class="btn slim" data-act="cornerMode">Fix corners</button><button class="btn slim" data-act="scaleMode">Set scale by hand</button><button class="btn slim" data-act="rerun">Measure again</button><button class="btn slim dark" data-act="newPhoto">New photo</button></div></div>`;
   return h;
+}
+
+// Both scales side by side while the coin method is being tested.
+function viewCoinCompare(a, r, g, is22) {
+  const c = r.coin;
+  if (!c) return ""; // the warning at the top already says no coin was found
+  const altPpi = r.scaleSource === "coin" ? r.basePpi : c.ppi;
+  const altName = r.scaleSource === "coin" ? (r.baseSource === "holes" ? "hole size" : r.baseSource === "sheet" ? "sheet size" : "") : `the ${coinName(c.type)}`;
+  const m = g && g.shots.length && altPpi ? measureGroup(g.shots, altPpi, r.holeIn) : null;
+  const diff = c.diffPct != null ? `${c.diffPct >= 0 ? "+" : ""}${c.diffPct.toFixed(1)}%` : "";
+  return `<div class="card soft" style="margin:10px 0 0;padding:10px 12px">
+    <b class="small">Coin check</b>
+    <p class="small" style="margin:4px 0">${esc(coinName(c.type)).replace(/^./, (x) => x.toUpperCase())} found${diff ? `, ${diff} vs. ${r.baseSource === "holes" ? "hole size" : "sheet size"}` : ""}.${m && altName ? ` By ${altName}: <b>${fmt(m.spreadIn)} in</b>${is22 ? ` · quarter ${m.quarter.pass ? "touches all" : "misses"} · dime ${m.dime.pass ? "covered" : "not covered"}` : ""}.` : ""}</p>
+    ${altPpi ? `<button class="btn slim" data-act="toggleScale">${r.scaleSource === "coin" ? "Use the hole/sheet scale" : `Use the ${esc(coinName(c.type))}'s scale`}</button>` : ""}
+  </div>`;
 }
 
 function viewRecent(ev, d) {
@@ -550,6 +572,7 @@ function afterRender() {
   on("qrIn", "change", (e) => e.target.files[0] && importQr(e.target.files[0]));
   on("xlsIn", "change", (e) => e.target.files[0] && importXlsx(e.target.files[0]));
   on("fileIn", "change", (e) => e.target.files[0] && startPhoto(e.target.files[0]));
+  on("coinSel", "change", (e) => { St.setSetting("coin", e.target.value); if (S.a?.photo) rerun(); else render(); });
   on("calSel", "change", (e) => { S.caliberId = e.target.value; if (S.a?.photo) rerun(); else render(); });
   on("sheetSel", "change", (e) => { const cur = St.settings().sheet || {}; St.setSetting("sheet", { ...cur, id: e.target.value }); if (S.a?.photo && e.target.value !== "custom") rerun(); else render(); });
   const custom = () => { const w = Number($("#shW")?.value), h = Number($("#shH")?.value); St.setSetting("sheet", { id: "custom", w, h }); if (S.a?.photo && w > 0 && h > 0) rerun(); };
@@ -627,6 +650,8 @@ async function rerun(extra = {}) {
   const opts = {
     caliberIn: cal.diaIn,
     holeFactor: holeFactor(cal.id),
+    coin: coinChoice() || null,
+    scaleFrom: a.scaleFrom || "base",
     shotsPerGroup: ev.shotsPerGroup || 5,
     sheet: sh.w > 0 && sh.h > 0 ? { w: sh.w, h: sh.h } : null,
     ...extra,
@@ -681,10 +706,26 @@ function drawCanvases() {
   const a = S.a, r = a.res;
   const cc = $("#cornerCv");
   if (cc) drawCorners(cc);
+  const coinCv = $("#coinCv");
+  if (coinCv && r?.coin) drawCoin(coinCv);
   const over = $("#overCv");
   if (over && a.rectCanvas) drawOverview(over);
   const gc = $("#groupCv");
   if (gc && r?.ppi) drawGroup(gc);
+}
+
+function drawCoin(cv) {
+  const a = S.a, c = a.res.coin, pc = a.photo.canvas;
+  const xs = c.outline.map((p) => p[0]), ys = c.outline.map((p) => p[1]);
+  const pad = 0.25 * Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  const x0 = Math.min(...xs) - pad, y0 = Math.min(...ys) - pad;
+  const size = Math.max(Math.max(...xs) - x0, Math.max(...ys) - y0) + pad;
+  const dpr = sizeCanvas(cv, 1), k = cv.width / size;
+  const ctx = cv.getContext("2d");
+  ctx.drawImage(pc, x0, y0, size, size, 0, 0, cv.width, cv.height);
+  ctx.strokeStyle = "#ff2a33"; ctx.lineWidth = 1.5 * dpr; ctx.beginPath();
+  c.outline.forEach((p, i) => (i ? ctx.lineTo((p[0] - x0) * k, (p[1] - y0) * k) : ctx.moveTo((p[0] - x0) * k, (p[1] - y0) * k)));
+  ctx.closePath(); ctx.stroke();
 }
 
 function drawOverview(cv) {
@@ -828,6 +869,14 @@ function findDup(eventId, p) {
   return St.roster(eventId).find((q) => norm(q.name) === norm(p.name) && norm(q.patrol) === norm(p.patrol) && norm(q.troop) === norm(p.troop));
 }
 
+// Both scales on every saved group, so the coin can be compared with holes/sheet on real targets.
+function compareFields(g, r, is22) {
+  const out = { baseSource: r.baseSource || null, basePpi: r.basePpi || null, coinType: r.coin?.type || null, coinPpi: r.coin?.ppi || null, coinDiffPct: r.coin?.diffPct ?? null };
+  if (r.basePpi) { const m = measureGroup(g.shots, r.basePpi, r.holeIn); out.spreadInBase = m.spreadIn; if (is22) { out.quarterBase = m.quarter.pass; out.dimeBase = m.dime.pass; } }
+  if (r.coin) { const m = measureGroup(g.shots, r.coin.ppi, r.holeIn); out.spreadInCoin = m.spreadIn; if (is22) { out.quarterCoin = m.quarter.pass; out.dimeCoin = m.dime.pass; } }
+  return out;
+}
+
 function storeGroup(g, pid) {
   const a = S.a, r = a.res, ev = activeEvent(), d = currentDiscipline();
   const m = measureGroup(g.shots, r.ppi, r.holeIn);
@@ -838,6 +887,7 @@ function storeGroup(g, pid) {
     dime: is22 ? m.dime.pass : null, quarter: is22 ? m.quarter.pass : null,
     dimeMarginIn: is22 ? m.dime.marginIn : null, quarterMarginIn: is22 ? m.quarter.marginIn : null,
     caliber: caliberOf(a.calId).label, scaleSource: r.scaleSource, ppi: r.ppi,
+    ...compareFields(g, r, is22),
   });
   g.savedIds = (g.savedIds || []).concat(pid);
   g.savedFor = St.label(person(pid));
@@ -929,6 +979,7 @@ const actions = {
     render(); doSyncSoon();
   },
   saveName: () => { const v = St.tidyName($("#firstName").value) || $("#firstName").value.trim(); if (!v) return toast("Enter your name."); St.setSetting("instructor", v); toast(`Thanks, ${v}`); render(); },
+  toggleScale: () => { const a = S.a; a.scaleFrom = a.res.scaleSource === "coin" ? "base" : "coin"; rerun(); },
   toggleEdit: () => { S.a.edit = !S.a.edit; S.a.selShot = null; render(); },
   saveAll: (el) => {
     if (activeEvent()?.locked) return toast("Scoring is locked for this event.");
@@ -1015,8 +1066,12 @@ function resultRows() {
       .concat(x.individuals.map((r) => [r.rank, St.display(r.person), r.person.troop, r.person.patrol, x.discipline.kind === "group" ? Math.round(r.value * 1000) / 1000 : r.value, r.entries,
         ...(x.hasCoins ? [r.coins ? `${r.coins.quarter} of ${r.coins.groups}` : "", r.coins ? `${r.coins.dime} of ${r.coins.groups}` : ""] : [])])),
   }));
-  const all = [["When", "Participant", "Troop", "Patrol", "Event", "Value", "Shots", "Dime", "Quarter", "Caliber", "Scale from", "Instructor"]]
-    .concat(St.scoresFor(ev.id).map((s) => { const p = person(s.personId) || {}; return [new Date(s.at).toLocaleString(), St.display(p), p.troop, p.patrol, s.disciplineName, s.value, s.shots ?? "", s.kind === "group" ? (s.dime ? "yes" : "no") : "", s.kind === "group" ? (s.quarter ? "yes" : "no") : "", s.caliber || "", s.scaleSource || "", s.instructor || ""]; }));
+  const yn = (v) => (v === true ? "yes" : v === false ? "no" : "");
+  const r3 = (v) => (typeof v === "number" ? Math.round(v * 1000) / 1000 : "");
+  const all = [["When", "Participant", "Troop", "Patrol", "Event", "Value", "Shots", "Dime", "Quarter", "Caliber", "Scale from", "Instructor",
+    "Group by holes/sheet (in)", "Quarter by holes/sheet", "Dime by holes/sheet", "Coin", "Group by coin (in)", "Quarter by coin", "Dime by coin", "Coin vs holes/sheet (%)"]]
+    .concat(St.scoresFor(ev.id).map((s) => { const p = person(s.personId) || {}; return [new Date(s.at).toLocaleString(), St.label(p), p.troop, p.patrol, s.disciplineName, s.value, s.shots ?? "", s.kind === "group" ? yn(s.dime) : "", s.kind === "group" ? yn(s.quarter) : "", s.caliber || "", s.scaleSource || "", s.instructor || "",
+      r3(s.spreadInBase), yn(s.quarterBase), yn(s.dimeBase), s.coinType || "", r3(s.spreadInCoin), yn(s.quarterCoin), yn(s.dimeCoin), typeof s.coinDiffPct === "number" ? Math.round(s.coinDiffPct * 10) / 10 : ""]; }));
   return { ev, patrols, per, all };
 }
 const fileBase = (ev) => (ev.name || "results").replace(/[^a-z0-9]+/gi, "_").replace(/^_|_$/g, "") + "_results";
