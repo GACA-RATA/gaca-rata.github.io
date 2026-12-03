@@ -412,15 +412,15 @@ function viewGroupScoring(ev, d) {
     <label class="f"><span>Caliber</span><select id="calSel">${CALIBERS.map((c) => `<option value="${c.id}" ${c.id === cal.id ? "selected" : ""}>${c.label}</option>`).join("")}</select></label>
     <label class="f"><span>Target sheet size</span><select id="sheetSel">${SHEETS.map((s) => `<option value="${s.id}" ${s.id === sh.id ? "selected" : ""}>${s.label}</option>`).join("")}</select></label></div>
     ${sh.id === "custom" ? `<div class="row"><label class="f"><span>Width (in)</span><input type="number" step="0.01" id="shW" value="${sh.w || ""}"></label><label class="f"><span>Height (in)</span><input type="number" step="0.01" id="shH" value="${sh.h || ""}"></label></div>` : ""}
-    <label class="f"><span>Coin on the board</span><select id="coinSel">${COIN_CHOICES.map(([id, l]) => `<option value="${id}" ${id === coinChoice() ? "selected" : ""}>${l}</option>`).join("")}</select></label>
-    <p class="small muted">The scale comes from the size of clean ${esc(cal.label)} holes, or the sheet size when every hole is torn together. A coin on the board is measured too, so the two can be compared.</p>
+    <label class="f"><span>Coin on the paper</span><select id="coinSel">${COIN_CHOICES.map(([id, l]) => `<option value="${id}" ${id === coinChoice() ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+    <p class="small muted">The scale comes from the size of clean ${esc(cal.label)} holes, or the sheet size when every hole is torn together. A coin lying on the paper is measured too, so the two can be compared.</p>
   </div>`;
   const a = S.a;
   if (!a) {
     h += `<div class="card"><h2>Take the photo</h2>
-      <ol class="steps small"><li>Take the target down and lay it on a <b>bright green or orange board</b>, with board showing on every side.</li>
-      <li>Fit the whole sheet in the photo, all four corners. An angle is fine.</li>
-      <li>${coinChoice() ? `Lay a <b>${coinName(coinChoice())}</b> flat on the board, about an inch from the paper.` : "No coin this time: the scale comes from the holes or the sheet size."}</li>
+      <ol class="steps small"><li>Take the target down and lay it flat on the bench, with bench showing on every side. Keep it on solid wood, <b>not across a gap between boards</b>: a hole over a gap looks black and can be missed.</li>
+      <li>${coinChoice() ? `Lay a <b>${coinName(coinChoice())}</b> flat on a <b>blank, white part of the paper</b>, away from the bullseyes and holes.` : "No coin this time: the scale comes from the holes or the sheet size."}</li>
+      <li>Fit the whole sheet in the photo, all four corners and the coin. An angle is fine.</li>
       <li>Good light, no shadow from your phone across the holes.</li></ol>
       <label class="btn primary big block" style="margin-top:12px">Take photo<input type="file" accept="image/*" capture="environment" id="camIn" class="hide"></label>
       <label class="btn block" style="margin-top:8px">Choose a saved photo<input type="file" accept="image/*" id="fileIn" class="hide"></label>
@@ -475,7 +475,8 @@ function viewGroupScoring(ev, d) {
       <button class="btn slim" data-act="fitView">Re-center</button>
     </div>
     ${m ? `<div><span class="muted small">Group size, center to center</span><div><span class="big-number">${fmt(m.spreadIn)}</span> <span class="unit">in</span></div>
-      <div class="small muted">Outside edges ${fmt(m.outsideIn)} in · <b style="color:${m.n === N ? "inherit" : "var(--warn)"}">${m.n} of ${N} shots</b></div></div>
+      <div class="small muted">Outside edges ${fmt(m.outsideIn)} in · <b style="color:${m.n === N ? "inherit" : "var(--warn)"}">${m.n} of ${N} shots</b></div>
+      <div class="small muted">Mean radius ${fmt(m.meanRadiusIn)} in${m.meanRadiusIn > 0 ? ` · score ${Math.round(100 / m.meanRadiusIn)} (100 ÷ mean radius)` : ""}</div></div>
       ${is22 ? `<div class="verdicts">
         <div class="verdict ${m.dime.pass ? "pass" : "fail"} ${close(m.dime.marginIn) ? "close" : ""}"><span class="small">Dime club</span><b>${m.dime.pass ? "Covered" : "Not covered"}</b><span class="small">${marg(m.dime.marginIn)}</span></div>
         <div class="verdict ${m.quarter.pass ? "pass" : "fail"} ${close(m.quarter.marginIn) ? "close" : ""}"><span class="small">Merit badge quarter</span><b>${m.quarter.pass ? "Touches all" : "Misses a hole"}</b><span class="small">${marg(m.quarter.marginIn)}</span></div>
@@ -884,6 +885,7 @@ function storeGroup(g, pid) {
   St.saveScore({
     eventId: ev.id, personId: pid, disciplineId: d.id, disciplineName: d.name, kind: "group",
     value: Math.round(m.spreadIn * 1000) / 1000, spreadIn: m.spreadIn, outsideIn: m.outsideIn, shots: m.n,
+    meanRadiusIn: m.meanRadiusIn,
     dime: is22 ? m.dime.pass : null, quarter: is22 ? m.quarter.pass : null,
     dimeMarginIn: is22 ? m.dime.marginIn : null, quarterMarginIn: is22 ? m.quarter.marginIn : null,
     caliber: caliberOf(a.calId).label, scaleSource: r.scaleSource, ppi: r.ppi,
@@ -1069,9 +1071,10 @@ function resultRows() {
   const yn = (v) => (v === true ? "yes" : v === false ? "no" : "");
   const r3 = (v) => (typeof v === "number" ? Math.round(v * 1000) / 1000 : "");
   const all = [["When", "Participant", "Troop", "Patrol", "Event", "Value", "Shots", "Dime", "Quarter", "Caliber", "Scale from", "Instructor",
-    "Group by holes/sheet (in)", "Quarter by holes/sheet", "Dime by holes/sheet", "Coin", "Group by coin (in)", "Quarter by coin", "Dime by coin", "Coin vs holes/sheet (%)"]]
+    "Group by holes/sheet (in)", "Quarter by holes/sheet", "Dime by holes/sheet", "Coin", "Group by coin (in)", "Quarter by coin", "Dime by coin", "Coin vs holes/sheet (%)", "Mean radius (in)", "Score (100 ÷ mean radius)"]]
     .concat(St.scoresFor(ev.id).map((s) => { const p = person(s.personId) || {}; return [new Date(s.at).toLocaleString(), St.label(p), p.troop, p.patrol, s.disciplineName, s.value, s.shots ?? "", s.kind === "group" ? yn(s.dime) : "", s.kind === "group" ? yn(s.quarter) : "", s.caliber || "", s.scaleSource || "", s.instructor || "",
-      r3(s.spreadInBase), yn(s.quarterBase), yn(s.dimeBase), s.coinType || "", r3(s.spreadInCoin), yn(s.quarterCoin), yn(s.dimeCoin), typeof s.coinDiffPct === "number" ? Math.round(s.coinDiffPct * 10) / 10 : ""]; }));
+      r3(s.spreadInBase), yn(s.quarterBase), yn(s.dimeBase), s.coinType || "", r3(s.spreadInCoin), yn(s.quarterCoin), yn(s.dimeCoin), typeof s.coinDiffPct === "number" ? Math.round(s.coinDiffPct * 10) / 10 : "",
+      r3(s.meanRadiusIn), s.meanRadiusIn > 0 ? Math.round(100 / s.meanRadiusIn) : ""]; }));
   return { ev, patrols, per, all };
 }
 const fileBase = (ev) => (ev.name || "results").replace(/[^a-z0-9]+/gi, "_").replace(/^_|_$/g, "") + "_results";

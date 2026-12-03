@@ -208,16 +208,20 @@ export function findSheet(img) {
   const { paper, backer } = estimateColors(sm);
   const sep = cdist(paper, backer);
   const T = sep * 0.5;
+  // The sheet is the big area that looks like paper: closer to the paper's color
+  // than the background's, and not dark. Dark gaps between bench boards, shadows
+  // and other dark things beside the target don't count, so they can't join the sheet.
   const mask = new Uint8Array(w * h);
   for (let i = 0, p = 0; i < w * h; i++, p += 4) {
-    if (cdist(ycc(data[p], data[p + 1], data[p + 2]), backer) > T) mask[i] = 1;
+    const c = ycc(data[p], data[p + 1], data[p + 2]);
+    if (cdist(c, backer) > T && cdist(c, paper) < cdist(c, backer) && c[0] > paper[0] * 0.55) mask[i] = 1;
   }
   const comp = largestComponent(mask, w, h);
   const warnings = [];
-  if (sep < 40) warnings.push("The backer and the paper look alike. Put a bright colored board behind the target.");
+  if (sep < 40) warnings.push("The paper and what's under it look alike. Lay the target on the wood bench or a colored board.");
   if (Math.hypot(backer[1], backer[2]) < 25)
-    warnings.push("The backer looks gray or black. Holes in black print are easier to find with a bright colored backer.");
-  if (comp.area < w * h * 0.08) return { ok: false, warnings: ["Could not find the target sheet. Lay it flat on the backer with some backer showing on every side."], paper, backer };
+    warnings.push("What's under the target looks gray or black. Holes in black print are easier to find on wood or a colored board.");
+  if (comp.area < w * h * 0.08) return { ok: false, warnings: ["Could not find the target sheet. Lay it flat on the bench with some wood showing on every side."], paper, backer };
 
   // edge pixels of the sheet region: left-most and right-most per row, top/bottom per column
   const edge = [];
@@ -606,7 +610,10 @@ export function analyze(img, opts) {
   // a coin on the board, measured in the same squared-up plane as the sheet
   let coin = null;
   if (opts.coin && COIN_SIZES[opts.coin]) {
-    coin = measureCoin(img, corners, colors, outW, outH, COIN_SIZES[opts.coin]);
+    // on the paper first (the usual way at the bench), then beside the sheet
+    const guess = basePpi || sheetPpi || null;
+    coin = measureCoinOnPaper(rect, colors, det.mask, corners, COIN_SIZES[opts.coin], guess) ||
+      measureCoin(img, corners, colors, outW, outH, COIN_SIZES[opts.coin]);
     if (coin) {
       coin.type = opts.coin;
       if (basePpi) {
@@ -614,7 +621,7 @@ export function analyze(img, opts) {
         if (Math.abs(coin.diffPct) > 12)
           warnings.push(`The coin measures ${Math.abs(coin.diffPct).toFixed(0)}% off from the ${baseSource === "holes" ? "holes" : "sheet size"}. Is it really a ${opts.coin}, lying flat on the board?`);
       }
-    } else warnings.push(`No ${opts.coin} found on the board. Lay it flat on the colored board, about an inch from the paper.`);
+    } else warnings.push(`No ${opts.coin} found. Lay it flat on a blank part of the paper, away from the bullseyes and holes, and keep it in the photo.`);
   }
   let ppi = null, scaleSource = null;
   if (opts.forcePpi) { ppi = opts.forcePpi; scaleSource = "manual"; }
@@ -865,4 +872,114 @@ function measureCoin(img, corners, colors, outW, outH, diaIn) {
   const outline = [];
   for (let i = 0; i < 48; i++) { const t = (i / 48) * Math.PI * 2; outline.push(applyH(Hb, ccx + r * Math.cos(t), ccy + r * Math.sin(t))); }
   return { ppi: (2 * r) / diaIn, dPx: 2 * r, rms, outline, photo: { x: pcx, y: pcy } };
+}
+
+
+// A coin lying on the paper. In the squared-up sheet it is a true circle: a
+// gray patch (darker than paper, lighter than print, no color) of about the
+// expected size. Its edge is then traced along 180 lines out from its center
+// and a circle fitted to the edge. Returns { ppi, dPx, rms, outline, onPaper } or null.
+function measureCoinOnPaper(rect, colors, holeMask, corners, diaIn, ppiGuess) {
+  const { width: w, height: h, data } = rect;
+  const pY = colors.paper[0];
+  const Y = new Float32Array(w * h);
+  const g = new Uint8Array(w * h);
+  for (let i = 0, p = 0; i < w * h; i++, p += 4) {
+    const c = ycc(data[p], data[p + 1], data[p + 2]);
+    Y[i] = c[0];
+    if (c[0] > 0.28 * pY && c[0] < 0.9 * pY && Math.hypot(c[1], c[2]) < 30 && !holeMask[i]) g[i] = 1;
+  }
+  // shave two pixels off every edge so thin gray print edges disappear
+  let cur = g;
+  for (let k = 0; k < 2; k++) {
+    const nx = new Uint8Array(w * h);
+    for (let y = 1; y < h - 1; y++)
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        if (cur[i] && cur[i - 1] && cur[i + 1] && cur[i - w] && cur[i + w]) nx[i] = 1;
+      }
+    cur = nx;
+  }
+  const want = ppiGuess ? diaIn * ppiGuess : null; // expected diameter in pixels
+  const label = new Int32Array(w * h).fill(-1), stack = new Int32Array(w * h);
+  let best = null;
+  for (let i = 0; i < w * h; i++) {
+    if (!cur[i] || label[i] !== -1) continue;
+    let sp = 0, n = 0, minX = w, maxX = 0, minY = h, maxY = 0;
+    stack[sp++] = i; label[i] = 1;
+    while (sp) {
+      const q = stack[--sp], x = q % w, y = (q / w) | 0;
+      n++;
+      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (cur[q - 1] && label[q - 1] === -1) { label[q - 1] = 1; stack[sp++] = q - 1; }
+      if (cur[q + 1] && label[q + 1] === -1) { label[q + 1] = 1; stack[sp++] = q + 1; }
+      if (cur[q - w] && label[q - w] === -1) { label[q - w] = 1; stack[sp++] = q - w; }
+      if (cur[q + w] && label[q + w] === -1) { label[q + w] = 1; stack[sp++] = q + w; }
+    }
+    const bw = maxX - minX + 1, bh = maxY - minY + 1, d = Math.max(bw, bh) + 4;
+    if (d < 24 || d > Math.min(w, h) * 0.35) continue;
+    if (Math.abs(bw - bh) > 0.2 * d) continue; // round
+    if (n < 0.45 * Math.PI * (d / 2) ** 2) continue; // mostly filled (glare can leave gaps)
+    if (want && (d < want * 0.7 || d > want * 1.3)) continue;
+    const score = want ? -Math.abs(d - want) : d;
+    if (!best || score > best.score) best = { score, cx: (minX + maxX + 1) / 2, cy: (minY + maxY + 1) / 2, r: d / 2 };
+  }
+  if (!best) return null;
+
+  // trace the edge: along each line out from the center, the spot where it turns from coin-gray to paper-white
+  const at = (x, y) => {
+    if (x < 0 || y < 0 || x >= w - 1 || y >= h - 1) return null;
+    const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * w + x0;
+    return Y[i] * (1 - fx) * (1 - fy) + Y[i + 1] * fx * (1 - fy) + Y[i + w] * (1 - fx) * fy + Y[i + w + 1] * fx * fy;
+  };
+  const fit = (pts) => {
+    let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sz = 0, sxz = 0, syz = 0;
+    for (const [x, y] of pts) { const z = x * x + y * y; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; sz += z; sxz += x * z; syz += y * z; }
+    const sol = solve([[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, pts.length]], [-sxz, -syz, -sz]);
+    if (!sol) return null;
+    const cx = -sol[0] / 2, cy = -sol[1] / 2;
+    return { cx, cy, r: Math.sqrt(Math.max(0, cx * cx + cy * cy - sol[2])) };
+  };
+  let c = { cx: best.cx, cy: best.cy, r: best.r }, pts = [];
+  for (let pass = 0; pass < 2; pass++) {
+    pts = [];
+    const step = 0.25;
+    for (let a = 0; a < 180; a++) {
+      const th = (a / 180) * Math.PI * 2, ux = Math.cos(th), uy = Math.sin(th);
+      let bestG = 0, bestT = null, prev = null, prevG = 0, prevPrevG = 0;
+      const prof = [];
+      for (let t = c.r * 0.75; t <= c.r * 1.25; t += step) prof.push([t, at(c.cx + ux * t, c.cy + uy * t)]);
+      if (prof.some((q) => q[1] == null)) continue;
+      for (let k = 2; k < prof.length - 2; k++) {
+        const gr = (prof[k + 2][1] - prof[k - 2][1]) / (4 * step); // brighter going outward
+        if (gr > bestG) { bestG = gr; bestT = k; }
+      }
+      if (bestT == null || bestG < pY * 0.04) continue; // no clear edge on this line (print or glare)
+      // sub-pixel: parabola through the gradient around the peak
+      const gAt = (k) => (prof[k + 2][1] - prof[k - 2][1]) / (4 * step);
+      let off = 0;
+      if (bestT > 2 && bestT < prof.length - 3) { const g0 = gAt(bestT - 1), g1 = gAt(bestT), g2 = gAt(bestT + 1), den = g0 - 2 * g1 + g2; if (den < 0) off = (0.5 * (g0 - g2)) / den; }
+      const tt = prof[bestT][0] + off * step;
+      pts.push([c.cx + ux * tt, c.cy + uy * tt]);
+    }
+    if (pts.length < 60) return null;
+    let f = fit(pts);
+    if (!f) return null;
+    // drop edge points that disagree (a print line or glare crossing the edge) and fit again
+    const res = pts.map(([x, y]) => Math.abs(Math.hypot(x - f.cx, y - f.cy) - f.r));
+    const lim = Math.max(1.5, 2.5 * median(res));
+    pts = pts.filter((_, i) => res[i] <= lim);
+    if (pts.length < 60) return null;
+    f = fit(pts);
+    if (!f) return null;
+    c = f;
+  }
+  let ss = 0;
+  for (const [x, y] of pts) ss += (Math.hypot(x - c.cx, y - c.cy) - c.r) ** 2;
+  const rms = Math.sqrt(ss / pts.length);
+  if (!(c.r > 8) || rms / c.r > 0.03) return null;
+  const Hb = homography([[0, 0], [w, 0], [w, h], [0, h]], corners);
+  const outline = [];
+  for (let i = 0; i < 48; i++) { const t = (i / 48) * Math.PI * 2; outline.push(applyH(Hb, c.cx + c.r * Math.cos(t), c.cy + c.r * Math.sin(t))); }
+  return { ppi: (2 * c.r) / diaIn, dPx: 2 * c.r, rms, outline, onPaper: true };
 }
