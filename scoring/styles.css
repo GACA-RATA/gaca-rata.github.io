@@ -44,12 +44,12 @@ button, input, select, textarea { font: inherit; color: inherit; }
 /* bottom tabs */
 .tabs {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;
-  display: grid; grid-template-columns: repeat(4, 1fr);
+  display: grid; grid-template-columns: repeat(5, 1fr);
   background: var(--paper); border-top: 1px solid var(--line);
   padding-bottom: env(safe-area-inset-bottom);
 }
 .tabs button {
-  min-height: 60px; border: 0; background: none; font-size: 13px; font-weight: 700; color: var(--muted);
+  min-height: 60px; border: 0; background: none; font-size: 12px; font-weight: 700; color: var(--muted);
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
 }
 .tabs button svg { width: 22px; height: 22px; }

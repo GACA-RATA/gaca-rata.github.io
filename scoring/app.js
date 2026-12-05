@@ -93,6 +93,7 @@ function confirmTap(el, label) {
 // ------------------------------------------------------------------ icons
 
 const ICON = {
+  quick: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="20" height="10" rx="2"/><path d="M6 7v4M10 7v3M14 7v4M18 7v3"/></svg>',
   events: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M3 9h18M8 2v4M16 2v4"/></svg>',
   score: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/></svg>',
   results: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 21V11M16 21V7M12 21V3M4 21h16"/></svg>',
@@ -100,7 +101,7 @@ const ICON = {
 };
 
 function renderTabs() {
-  const tabs = [["events", "Events"], ["score", "Score"], ["results", "Results"], ["settings", "Settings"]];
+  const tabs = [["events", "Events"], ["score", "Score"], ["quick", "Measure"], ["results", "Results"], ["settings", "Settings"]];
   $("#tabs").innerHTML = tabs.map(([k, l]) => `<button data-tab="${k}" class="${S.tab === k ? "on" : ""}">${ICON[k]}<span>${l}</span></button>`).join("");
 }
 
@@ -113,6 +114,7 @@ function render() {
   const v = $("#view");
   if (S.tab === "events") v.innerHTML = viewEvents();
   else if (S.tab === "score") v.innerHTML = viewScore();
+  else if (S.tab === "quick") v.innerHTML = viewQuick();
   else if (S.tab === "results") v.innerHTML = viewResults();
   else v.innerHTML = viewSettings();
   afterRender();
@@ -371,6 +373,19 @@ function viewScore() {
   return h;
 }
 
+// ---------------- quick measure: a target outside any event, nothing saved
+
+const QUICK_DISC = { id: "quick", name: "Quick measure", kind: "group", caliberId: "22lr", rule: "best", on: true };
+const quickEvent = () => ({ id: "quick", name: "Quick measure", shotsPerGroup: Number(St.settings().quickShots) || 5, disciplines: [QUICK_DISC] });
+
+function viewQuick() {
+  const ev = quickEvent();
+  return `<h1>Quick measure</h1>
+    <p class="muted">Measure a target outside an event. Nothing is saved or shared.</p>
+    <div class="card"><label class="f"><span>Shots per group</span><select id="quickShots">${[3, 4, 5, 10].map((n) => `<option value="${n}" ${n === ev.shotsPerGroup ? "selected" : ""}>${n}</option>`).join("")}</select></label></div>
+    ${viewGroupScoring(ev, QUICK_DISC)}`;
+}
+
 function viewParticipantPick(ev) {
   const people = St.roster(ev.id);
   const sel = person(S.personId);
@@ -484,10 +499,10 @@ function viewGroupScoring(ev, d) {
       ${close(m.dime.marginIn) || close(m.quarter.marginIn) ? '<div class="note warn" style="margin-top:10px">Too close to call from a photo. Check it with a real coin.</div>' : ""}` : ""}` : '<p class="muted">No shots in this group yet. Tap <b>Fix markers</b>, then tap the holes to add them.</p>'}
     <p class="small muted" style="margin-top:10px">${srcText} · ${fmt(r.ppi, 0)} px per inch</p>
     ${viewCoinCompare(a, r, g, is22)}
-    <div style="display:grid;gap:8px">
+    ${S.tab === "quick" ? "" : `<div style="display:grid;gap:8px">
       <button class="btn primary big block" data-act="saveGroup" ${pid && m && !savedHere ? "" : "disabled"}>${!pid ? "Pick a participant to save" : savedHere ? "Saved for " + esc(pName) + " ✓" : `Save group ${L(g)} for ` + esc(pName)}</button>
       ${pid && scored.length > 1 && unsaved.length > 1 ? `<button class="btn dark block" data-act="saveAll">Save all ${unsaved.length} groups for ${esc(pName)}</button>` : ""}
-    </div>
+    </div>`}
   </div>
   <div class="card"><h2>Whole sheet</h2><p class="small muted">Tap a group to work on it.</p><div class="canvasWrap"><canvas id="overCv"></canvas></div>
     ${r.coin ? `<div style="display:flex;gap:10px;align-items:center;margin-top:10px"><div class="canvasWrap" style="width:96px;flex:0 0 96px"><canvas id="coinCv"></canvas></div><p class="small muted" style="margin:0">The red ring is where the app found the ${esc(coinName(r.coin.type))}. It should sit right on the coin's edge.</p></div>` : ""}
@@ -573,6 +588,7 @@ function afterRender() {
   on("qrIn", "change", (e) => e.target.files[0] && importQr(e.target.files[0]));
   on("xlsIn", "change", (e) => e.target.files[0] && importXlsx(e.target.files[0]));
   on("fileIn", "change", (e) => e.target.files[0] && startPhoto(e.target.files[0]));
+  on("quickShots", "change", (e) => { St.setSetting("quickShots", Number(e.target.value)); if (S.a?.photo) rerun(); else render(); });
   on("coinSel", "change", (e) => { St.setSetting("coin", e.target.value); if (S.a?.photo) rerun(); else render(); });
   on("calSel", "change", (e) => { S.caliberId = e.target.value; if (S.a?.photo) rerun(); else render(); });
   on("sheetSel", "change", (e) => { const cur = St.settings().sheet || {}; St.setSetting("sheet", { ...cur, id: e.target.value }); if (S.a?.photo && e.target.value !== "custom") rerun(); else render(); });
@@ -645,7 +661,7 @@ async function startPhoto(file) {
 async function rerun(extra = {}) {
   const a = S.a;
   if (!a?.photo) return;
-  const ev = activeEvent(), d = currentDiscipline();
+  const ev = S.tab === "quick" ? quickEvent() : activeEvent(), d = S.tab === "quick" ? QUICK_DISC : currentDiscipline();
   const cal = caliberOf(S.caliberId || d.caliberId);
   const sh = sheetChoice();
   const opts = {
@@ -1028,7 +1044,11 @@ const actions = {
 
 document.addEventListener("click", (e) => {
   const t = e.target.closest("[data-tab]");
-  if (t) { S.tab = t.dataset.tab; S.editEvent = null; render(); window.scrollTo(0, 0); return; }
+  if (t) {
+    // the Measure tab and the Score tab each work on their own photo
+    if ((t.dataset.tab === "quick") !== (S.tab === "quick")) S.a = null;
+    S.tab = t.dataset.tab; S.editEvent = null; render(); window.scrollTo(0, 0); return;
+  }
   const b = e.target.closest("[data-act]");
   if (b && actions[b.dataset.act] && !b.disabled) actions[b.dataset.act](b);
 });
