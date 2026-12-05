@@ -6,7 +6,11 @@
 //   1. Find the target sheet against the backer (a colored board behind it).
 //   2. Square the sheet up (perspective correction) so an angled photo
 //      measures the same as a straight-on one.
-//   3. Find holes: pixels where the backer color shows through the paper.
+//   3. Find holes: pixels where the bench shows through the paper, either in
+//      its own color or as a dark spot (the bench in shadow under the paper),
+//      judged against the paper right around them. Printed lines and numbers
+//      are shaved off, and the coin and solid black bullseyes are cut out.
+//      A coin that looks oval straightens out any stretch left in the picture.
 //   4. Scale: clean single holes have a known size (caliber), so their size in
 //      pixels gives pixels-per-inch. A known sheet size is the cross-check and
 //      the fallback when every hole in the group is torn together.
@@ -106,8 +110,12 @@ function estimateColors(img) {
       const p = (y * w + x) * 4;
       band.push(ycc(data[p], data[p + 1], data[p + 2]));
     }
-  band.sort((a, b) => cdist(b, paper) - cdist(a, paper));
-  const far = band.slice(0, Math.max(10, Math.floor(band.length * 0.3)));
+  // ignore very dark pixels (gaps between bench boards, shadows): holes show the
+  // surface itself, not the gaps
+  const lit = band.filter((c) => c[0] > paper[0] * 0.3);
+  const pool = lit.length > band.length * 0.15 ? lit : band;
+  pool.sort((a, b) => cdist(b, paper) - cdist(a, paper));
+  const far = pool.slice(0, Math.max(10, Math.floor(pool.length * 0.3)));
   const backer = [0, 1, 2].map((i) => median(far.map((c) => c[i])));
   return { paper, backer };
 }
@@ -309,12 +317,21 @@ function sideLengths(c) {
 export function warp(img, corners, w, h) {
   const dst = [[0, 0], [w, 0], [w, h], [0, h]];
   const H = homography(dst, corners); // output -> photo
-  const out = new Uint8ClampedArray(w * h * 4);
   const { w: sw, h: shh } = sideLengths(corners);
   const ss = Math.max(sw / w, shh / h) > 1.6 ? 2 : 1;
+  return warpH(img, H, w, h, ss);
+}
+
+// Fill a w×h image by sampling the photo at H·(x, y). `fill` (optional) gives a
+// color for output pixels that fall off the sheet: (x, y) -> [r,g,b] or null.
+export function warpH(img, H, w, h, ss = 1, fill = null) {
+  const out = new Uint8ClampedArray(w * h * 4);
   const src = img.data, W = img.width, Hh = img.height;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      const f = fill && fill(x + 0.5, y + 0.5);
+      if (f) { out[o] = f[0]; out[o + 1] = f[1]; out[o + 2] = f[2]; out[o + 3] = 255; continue; }
       let r = 0, g = 0, b = 0;
       for (let sy = 0; sy < ss; sy++)
         for (let sx = 0; sx < ss; sx++) {
@@ -330,11 +347,16 @@ export function warp(img, corners, w, h) {
           g += src[p00 + 1] * w00 + src[p10 + 1] * w10 + src[p01 + 1] * w01 + src[p11 + 1] * w11;
           b += src[p00 + 2] * w00 + src[p10 + 2] * w10 + src[p01 + 2] * w01 + src[p11 + 2] * w11;
         }
-      const n = ss * ss, o = (y * w + x) * 4;
+      const n = ss * ss;
       out[o] = r / n; out[o + 1] = g / n; out[o + 2] = b / n; out[o + 3] = 255;
     }
   }
   return { width: w, height: h, data: out };
+}
+function mul3(A, B) {
+  const C = new Array(9).fill(0);
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) for (let k = 0; k < 3; k++) C[i * 3 + j] += A[i * 3 + k] * B[k * 3 + j];
+  return C;
 }
 
 // ---------------------------------------------------------------- holes
@@ -607,19 +629,79 @@ export function analyze(img, opts) {
   const holesAgree = !sheetPpi || !holePpi || Math.abs(holePpi - sheetPpi) / sheetPpi <= 0.06;
   if (holePpi && (singles.length >= 3 || !sheetPpi) && holesAgree) { basePpi = holePpi; baseSource = "holes"; }
   else if (sheetPpi) { basePpi = sheetPpi; baseSource = "sheet"; }
-  // a coin on the board, measured in the same squared-up plane as the sheet
-  let coin = null;
+  // a coin on the paper (or beside it), measured in the same squared-up plane as the sheet
+  let coin = null, Hcur = homography([[0, 0], [outW, 0], [outW, outH], [0, outH]], corners), rounded = null;
+  let bg = localPaperY(rect);
   if (opts.coin && COIN_SIZES[opts.coin]) {
-    // on the paper first (the usual way at the bench), then beside the sheet
-    const guess = basePpi || sheetPpi || null;
-    coin = measureCoinOnPaper(rect, colors, det.mask, corners, COIN_SIZES[opts.coin], guess) ||
-      measureCoin(img, corners, colors, outW, outH, COIN_SIZES[opts.coin]);
+    const dia = COIN_SIZES[opts.coin];
+    const guess = sheetPpi || null; // hole sizes are too rough on real photos to guess the coin size from
+    let ce = findCoinEllipse(rect, colors, bg, dia, guess);
+    let closeUp = false;
+    if (!ce && guess) {
+      // Not the size the sheet says: a close-up, where the "sheet" found is
+      // just the part of the paper in the photo. Look for a coin of any size.
+      ce = findCoinEllipse(rect, colors, bg, dia, null);
+      if (ce && Math.abs((2 * ce.r) / dia - guess) / guess > 0.25) closeUp = true;
+      else ce = null;
+    }
+    // A coin that looks oval means the squared-up picture is still stretched a
+    // little (sheet edge hidden, wrong sheet size, a close-up taken at an angle).
+    // Stretch the picture back so the coin is round, and measure again.
+    if (ce && ce.a / ce.b > 1.012) {
+      const { A, Ai } = roundingMap(ce);
+      const W0 = rect.width, H0 = rect.height;
+      const mapF = ([x, y]) => [A[0] * (x - ce.cx) + A[1] * (y - ce.cy) + ce.cx, A[2] * (x - ce.cx) + A[3] * (y - ce.cy) + ce.cy];
+      const cs = [[0, 0], [W0, 0], [W0, H0], [0, H0]].map(mapF);
+      const ox = Math.min(...cs.map((c) => c[0])), oy = Math.min(...cs.map((c) => c[1]));
+      const W1 = Math.round(Math.max(...cs.map((c) => c[0])) - ox), H1 = Math.round(Math.max(...cs.map((c) => c[1])) - oy);
+      if (W1 * H1 < 9e6) {
+        // new pixel (u, v) -> old squared-up pixel -> photo
+        const tx = ox - ce.cx, ty = oy - ce.cy;
+        const Minv = [Ai[0], Ai[1], Ai[0] * tx + Ai[1] * ty + ce.cx, Ai[2], Ai[3], Ai[2] * tx + Ai[3] * ty + ce.cy, 0, 0, 1];
+        const pr = colors.paper[2] + colors.paper[0], pb = colors.paper[1] + colors.paper[0];
+        const pg = (colors.paper[0] - 0.299 * pr - 0.114 * pb) / 0.587;
+        const paperRGB = [pr, pg, pb];
+        const fill = (u, v) => {
+          const x = Minv[0] * u + Minv[1] * v + Minv[2], y = Minv[3] * u + Minv[4] * v + Minv[5];
+          return x < 0 || y < 0 || x > W0 || y > H0 ? paperRGB : null;
+        };
+        const Hn = mul3(Hcur, Minv);
+        const { w: sw, h: shh } = sideLengths(corners);
+        const ss = Math.max(sw / outW, shh / outH) > 1.6 ? 2 : 1;
+        const r2 = warpH(img, Hn, W1, H1, ss, fill);
+        const bg2 = localPaperY(r2);
+        const ncx = ce.cx - ox, ncy = ce.cy - oy;
+        const ce2 = findCoinEllipse(r2, colors, bg2, dia, (2 * ce.r) / dia, (x, y) => Math.hypot(x - ncx, y - ncy) > ce.r * 0.5);
+        if (ce2 && ce2.a / ce2.b < ce.a / ce.b) {
+          rounded = { was: ce.a / ce.b };
+          rect = r2; bg = bg2; Hcur = Hn; ce = ce2; outW = W1; outH = H1;
+          det = holeBlobs(rect, colors.backer, colors.paper);
+          singles = singleHoles(det.blobs, sheetPpi ? holeIn * sheetPpi : null);
+        }
+      }
+    }
+    if (ce) {
+      const outline = [];
+      for (let i = 0; i < 48; i++) {
+        const t = (i / 48) * Math.PI * 2;
+        outline.push(applyH(Hcur, ce.cx + ce.r * Math.cos(t), ce.cy + ce.r * Math.sin(t)));
+      }
+      coin = { ppi: (2 * ce.r) / dia, dPx: 2 * ce.r, rms: ce.rms, outline, onPaper: true, rect: { x: ce.cx, y: ce.cy, r: ce.r }, oval: ce.a / ce.b, rounded };
+    } else coin = measureCoin(img, corners, colors, outW, outH, dia);
+    if (coin && closeUp) {
+      sheetPpi = null; coin.closeUp = true;
+      if (baseSource === "sheet") { basePpi = null; baseSource = null; }
+    }
     if (coin) {
       coin.type = opts.coin;
-      if (basePpi) {
+      if (basePpi && baseSource === "holes" && singles.length >= 3) {
         coin.diffPct = ((coin.ppi - basePpi) / basePpi) * 100;
-        if (Math.abs(coin.diffPct) > 12)
-          warnings.push(`The coin measures ${Math.abs(coin.diffPct).toFixed(0)}% off from the ${baseSource === "holes" ? "holes" : "sheet size"}. Is it really a ${opts.coin}, lying flat on the board?`);
+        if (Math.abs(coin.diffPct) > 12 && Math.abs(coin.diffPct) < 40) // farther off than that, the "holes" were not clean holes
+          warnings.push(`The coin measures ${Math.abs(coin.diffPct).toFixed(0)}% off from the holes. Is it really a ${opts.coin}, lying flat on the paper?`);
+      } else if (sheetPpi && !rounded) {
+        coin.diffPct = ((coin.ppi - sheetPpi) / sheetPpi) * 100;
+        if (Math.abs(coin.diffPct) > 15)
+          warnings.push(`The coin measures ${Math.abs(coin.diffPct).toFixed(0)}% off from the sheet size. Is it really a ${opts.coin}, and is the sheet size right?`);
       }
     } else warnings.push(`No ${opts.coin} found. Lay it flat on a blank part of the paper, away from the bullseyes and holes, and keep it in the photo.`);
   }
@@ -637,19 +719,35 @@ export function analyze(img, opts) {
     warnings.push("No clean single hole to set the scale from. Pick the sheet size or set the scale by hand.");
     return { ok: true, stage: "scale", rect, corners, colors, warnings, groups: [], ppi: null, scaleSource: null, holeIn, singles: 0, coin, basePpi, baseSource };
   }
-  if (scaleSource === "holes" && singles.length < 3)
+  if (scaleSource === "holes" && singles.length < 3 && !coin)
     warnings.push(`Scale is from ${singles.length} clean hole${singles.length === 1 ? "" : "s"}. Check it against a known size if you can.`);
 
   // Shots: one per clean hole, more where holes are torn together.
   const rPx = (holeIn * ppi) / 2;
   const singleArea = Math.PI * rPx * rPx;
   const maxBlob = singleArea * 40;
-  const holes = det.blobs.filter((b) => b.area > singleArea * 0.3 && b.area < maxBlob);
-  // Sort holes into groups. On sheets with several printed bullseyes (A-17,
-  // A-32, dot sheets) each hole goes with the bullseye it is nearest, the way
-  // an instructor scores by eye. Holes far from any bullseye, and sheets with
-  // fewer than two bullseyes, fall back to grouping holes that sit close together.
-  const bulls = findBulls(rect, colors, ppi, det.mask);
+  // Bullseyes first (solid ones are cut out of the hole picture), then holes:
+  // where the bench shows through (its color, or dark shadow under the paper).
+  const fb = findBulls(rect, colors, ppi, det.mask, bg);
+  const notCoin = (u) => !(coin && coin.rect && Math.hypot(u.x - coin.rect.x, u.y - coin.rect.y) < coin.rect.r + u.r * 0.5); // the coin is not a bullseye
+  const bulls = fb.filter(notCoin);
+  const dark = darkHoleMask(rect, colors, bg, rPx, coin && coin.rect, fb.solids.filter(notCoin));
+  const both = new Uint8Array(det.w * det.h);
+  // the bench-color test only works when the bench and the paper differ
+  const useBacker = cdist(colors.paper, colors.backer) > 40;
+  for (let i = 0; i < both.length; i++) both[i] = dark[i] | (useBacker ? det.mask[i] : 0);
+  if (coin && coin.rect) { // nothing under the coin is a hole
+    const { x, y, r } = coin.rect, R = r * 1.22 + 3; // and its shadow
+    for (let yy = Math.max(0, Math.floor(y - R)); yy <= Math.min(det.h - 1, y + R); yy++)
+      for (let xx = Math.max(0, Math.floor(x - R)); xx <= Math.min(det.w - 1, x + R); xx++)
+        if ((xx + 0.5 - x) ** 2 + (yy + 0.5 - y) ** 2 <= R * R) both[yy * det.w + xx] = 0;
+  }
+  const blobs = blobsFromMask(both, det.w, det.h);
+  // holes are hole-sized and not thin lines of print
+  // holes are hole-sized, not thin lines of print, and not along the sheet's edge (shadows, curl, tape)
+  const edge = Math.round(Math.min(det.w, det.h) * 0.012) + 2;
+  const holes = blobs.filter((b) => b.area > singleArea * 0.3 && b.area < maxBlob && b.semiMinor > rPx * 0.45 &&
+    b.minX > edge && b.minY > edge && b.maxX < det.w - 1 - edge && b.maxY < det.h - 1 - edge);
   const byRoot = new Map();
   const loose = [];
   if (bulls.length >= 2) {
@@ -704,56 +802,98 @@ export function analyze(img, opts) {
   groups.sort((a, b) => { const [ax, ay] = at(a), [bx, by] = at(b); return Math.abs(ay - by) > 0.5 * ppi ? ay - by : ax - bx; });
   for (const g of groups) if (g.shots.length !== perGroup && g.shots.length > 1)
     g.note = `Found ${g.shots.length} shots here, expected ${perGroup}. Check the markers.`;
+  // A close-up scaled by the coin doesn't need the whole sheet, but the angle matters more.
+  if (scaleSource === "coin" && !opts.corners && warnings.some((x) => /runs off the edge|look alike/.test(x))) {
+    for (let i = warnings.length - 1; i >= 0; i--) if (/runs off the edge|look alike/.test(warnings[i])) warnings.splice(i, 1);
+    if (!sheet || coin.closeUp) warnings.push(`Close-up: the ${opts.coin} sets the scale. Hold the phone flat over the paper with the ${opts.coin} close to the group.`);
+  }
 
   return {
     ok: true, stage: "done", rect, corners, colors, warnings, groups, ppi, scaleSource,
-    holePpi, sheetPpi, holeIn, singles: singles.length, rPx, bulls: bulls.length, coin, basePpi, baseSource,
+    holePpi, sheetPpi, holeIn, singles: singles.length, rPx, bulls: bulls.length, bullList: bulls, coin, basePpi, baseSource,
   };
 }
 
 // Printed bullseyes: round dark marks (solid black centers or ring sets)
 // between 0.3" and 4" across. Holes inside the black count as part of it, and
 // rings that share a center are treated as one bullseye.
-function findBulls(rect, colors, ppi, holeMask) {
+function findBulls(rect, colors, ppi, holeMask, bg) {
   const { width: w, height: h, data } = rect;
-  const yDark = colors.paper[0] * 0.5;
   const mask = new Uint8Array(w * h);
   for (let i = 0, q = 0; i < w * h; i++, q += 4) {
     const y = 0.299 * data[q] + 0.587 * data[q + 1] + 0.114 * data[q + 2];
-    if (y < yDark) mask[i] = 2; // printed ink
+    if (y < (bg ? bg[i] * 0.5 : colors.paper[0] * 0.5)) mask[i] = 2; // printed ink
     else if (holeMask[i]) mask[i] = 1; // a hole inside the print
   }
-  const label = new Int32Array(w * h).fill(-1);
-  const stack = new Int32Array(w * h);
   const cands = [];
-  for (let i = 0; i < w * h; i++) {
-    if (!mask[i] || label[i] !== -1) continue;
-    let sp = 0, n = 0, ink = 0, sx = 0, sy = 0, minX = w, maxX = 0, minY = h, maxY = 0;
-    stack[sp++] = i; label[i] = 1;
-    while (sp) {
-      const q = stack[--sp], x = q % w, y = (q / w) | 0;
-      n++; sx += x; sy += y; if (mask[q] === 2) ink++;
-      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
-      if (x > 0 && mask[q - 1] && label[q - 1] === -1) { label[q - 1] = 1; stack[sp++] = q - 1; }
-      if (x < w - 1 && mask[q + 1] && label[q + 1] === -1) { label[q + 1] = 1; stack[sp++] = q + 1; }
-      if (y > 0 && mask[q - w] && label[q - w] === -1) { label[q - w] = 1; stack[sp++] = q - w; }
-      if (y < h - 1 && mask[q + w] && label[q + w] === -1) { label[q + w] = 1; stack[sp++] = q + w; }
-    }
-    const bw = maxX - minX + 1, bh = maxY - minY + 1, d = Math.max(bw, bh);
-    if (d < 0.3 * ppi || d > 4 * ppi) continue;
-    if (Math.abs(bw - bh) > 0.15 * d) continue; // round marks have a square outline
-    const cx = sx / n + 0.5, cy = sy / n + 0.5;
-    const bx = (minX + maxX + 1) / 2, by = (minY + maxY + 1) / 2;
-    if (Math.hypot(cx - bx, cy - by) > 0.12 * d) continue; // the dark is spread evenly around its center
-    if (n < 0.08 * d * d) continue; // more than a hairline
+  for (const c of labelMask(mask, w, h, 30)) {
+    const bw = c.maxX - c.minX + 1, bh = c.maxY - c.minY + 1, d = Math.max(bw, bh);
+    if (d < 0.3 * ppi || d > 6 * ppi) continue;
+    const n = c.px.length;
+    let ink = 0; for (const q of c.px) if (mask[q] === 2) ink++;
     if (ink < 0.6 * n) continue; // mostly printed ink, so a cluster of holes isn't mistaken for a bullseye
-    cands.push({ x: bx, y: by, r: d / 2 });
+    if (n >= 0.08 * d * d) {
+      // solid: fit a circle to the outer edge, ignoring holes torn into it
+      let cx = (c.minX + c.maxX + 1) / 2, cy = (c.minY + c.maxY + 1) / 2;
+      const far = new Array(72).fill(null);
+      for (const q of c.px) {
+        const x = (q % w) + 0.5, y = ((q / w) | 0) + 0.5;
+        const k = Math.floor(((Math.atan2(y - cy, x - cx) + Math.PI) / (2 * Math.PI)) * 72) % 72;
+        const r = Math.hypot(x - cx, y - cy);
+        if (!far[k] || r > far[k][2]) far[k] = [x, y, r];
+      }
+      const pts = far.filter(Boolean).map((f) => [f[0], f[1]]);
+      const fc = robustCircle(pts, 0.05);
+      if (!fc || fc.inliers < 0.45 || fc.cover < 0.5) continue;
+      if (fc.r * 2 < 0.3 * ppi || fc.r * 2 > 4.5 * ppi) continue;
+      // the disk is mostly dark
+      let inside = 0, dark = 0;
+      for (let y = Math.floor(fc.cy - fc.r); y <= fc.cy + fc.r; y += 2)
+        for (let x = Math.floor(fc.cx - fc.r); x <= fc.cx + fc.r; x += 2) {
+          if (x < 0 || y < 0 || x >= w || y >= h || (x + 0.5 - fc.cx) ** 2 + (y + 0.5 - fc.cy) ** 2 > fc.r * fc.r) continue;
+          inside++; if (mask[y * w + x]) dark++;
+        }
+      if (!inside) continue;
+      const solid = dark / inside > 0.85;
+      if (dark / inside < 0.25) continue;
+      cands.push({ x: fc.cx, y: fc.cy, r: fc.r, solid });
+    } else {
+      // a printed ring (outline circle): its pixels lie on one circle
+      if (Math.min(bw, bh) / d < 0.8) continue;
+      const pts = [];
+      for (let i = 0; i < c.px.length; i += Math.max(1, Math.floor(c.px.length / 1500))) { const q = c.px[i]; pts.push([(q % w) + 0.5, ((q / w) | 0) + 0.5]); }
+      const fc = robustCircle(pts, 0.03);
+      if (!fc || fc.inliers < 0.7 || fc.cover < 0.75) continue;
+      cands.push({ x: fc.cx, y: fc.cy, r: fc.r, solid: false });
+    }
   }
   // Bullseyes never sit inside one another, so anything inside a bigger one is
   // part of it: its inner rings, or a piece of black cut off by torn paper.
   cands.sort((a, b) => b.r - a.r);
   const bulls = [];
   for (const c of cands) if (!bulls.some((u) => Math.hypot(u.x - c.x, u.y - c.y) < u.r)) bulls.push(c);
+  // Solid black centers, also inside ring sets (A-17): from each bullseye's
+  // center, the black runs out to the radius where the dark stops being solid.
+  const solids = [];
+  for (const u of bulls) {
+    const maxR = Math.ceil(u.r), cnt = new Int32Array(maxR + 2), drk = new Int32Array(maxR + 2);
+    for (let y = Math.max(0, Math.floor(u.y - maxR)); y <= Math.min(h - 1, u.y + maxR); y++)
+      for (let x = Math.max(0, Math.floor(u.x - maxR)); x <= Math.min(w - 1, u.x + maxR); x++) {
+        const r = Math.round(Math.hypot(x + 0.5 - u.x, y + 0.5 - u.y));
+        if (r > maxR) continue;
+        cnt[r]++; if (mask[y * w + x]) drk[r]++;
+      }
+    // the black ends where the dark stays thin for a stretch (the white gap
+    // before the rings); holes punched through the black only dip it briefly
+    const run = Math.max(3, Math.round(0.06 * ppi));
+    let R = 0, low = 0;
+    for (let r = 0; r <= maxR; r++) {
+      if (cnt[r] && drk[r] / cnt[r] < 0.5) { if (++low >= run) break; }
+      else { low = 0; R = r; }
+    }
+    if (R >= 0.12 * ppi) solids.push({ x: u.x, y: u.y, r: R + 0.5, solid: true });
+  }
+  bulls.solids = solids;
   return bulls;
 }
 
@@ -887,7 +1027,9 @@ function measureCoinOnPaper(rect, colors, holeMask, corners, diaIn, ppiGuess) {
   for (let i = 0, p = 0; i < w * h; i++, p += 4) {
     const c = ycc(data[p], data[p + 1], data[p + 2]);
     Y[i] = c[0];
-    if (c[0] > 0.28 * pY && c[0] < 0.9 * pY && Math.hypot(c[1], c[2]) < 30 && !holeMask[i]) g[i] = 1;
+    // darker than paper, lighter than print. No color test: phone white balance
+    // can make a quarter look gray, blue or copper, and close to the wood color.
+    if (c[0] > 0.28 * pY && c[0] < 0.88 * pY) g[i] = 1;
   }
   // shave two pixels off every edge so thin gray print edges disappear
   let cur = g;
@@ -981,5 +1123,332 @@ function measureCoinOnPaper(rect, colors, holeMask, corners, diaIn, ppiGuess) {
   const Hb = homography([[0, 0], [w, 0], [w, h], [0, h]], corners);
   const outline = [];
   for (let i = 0; i < 48; i++) { const t = (i / 48) * Math.PI * 2; outline.push(applyH(Hb, c.cx + c.r * Math.cos(t), c.cy + c.r * Math.sin(t))); }
-  return { ppi: (2 * c.r) / diaIn, dPx: 2 * c.r, rms, outline, onPaper: true };
+  return { ppi: (2 * c.r) / diaIn, dPx: 2 * c.r, rms, outline, onPaper: true, rect: { x: c.cx, y: c.cy, r: c.r } };
+}
+
+
+// ---------------------------------------------------------------- real-photo helpers
+//
+// Bench photos show holes as dark spots (the bench in shadow under the paper),
+// not as the bench color, and the paper is never evenly lit. These helpers
+// judge every pixel against the paper right around it.
+
+// Brightness of the paper near each pixel (bright end of each block, smoothed).
+export function localPaperY(rect) {
+  const { width: w, height: h, data } = rect;
+  const B = Math.max(16, Math.round(Math.min(w, h) / 14));
+  const gw = Math.ceil(w / B), gh = Math.ceil(h / B);
+  const grid = new Float32Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++)
+    for (let gx = 0; gx < gw; gx++) {
+      const v = [];
+      for (let y = gy * B; y < Math.min(h, (gy + 1) * B); y += 2)
+        for (let x = gx * B; x < Math.min(w, (gx + 1) * B); x += 2) {
+          const p = (y * w + x) * 4;
+          v.push(0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]);
+        }
+      v.sort((a, b) => a - b);
+      grid[gy * gw + gx] = v[Math.floor(v.length * 0.85)] || 0;
+    }
+  // a block filled by print or a coin reads dark: take the brighter of it and its neighbors' median
+  const sm = new Float32Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++)
+    for (let gx = 0; gx < gw; gx++) {
+      const nb = [];
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const x = gx + dx, y = gy + dy;
+        if (x >= 0 && y >= 0 && x < gw && y < gh) nb.push(grid[y * gw + x]);
+      }
+      sm[gy * gw + gx] = Math.max(grid[gy * gw + gx], median(nb));
+    }
+  const bg = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const fy = Math.min(gh - 1, Math.max(0, (y + 0.5) / B - 0.5)), y0 = Math.min(gh - 2, fy | 0), ty = gh > 1 ? fy - y0 : 0;
+    for (let x = 0; x < w; x++) {
+      const fx = Math.min(gw - 1, Math.max(0, (x + 0.5) / B - 0.5)), x0 = Math.min(gw - 2, fx | 0), tx = gw > 1 ? fx - x0 : 0;
+      const g = (yy, xx) => sm[Math.max(0, yy) * gw + Math.max(0, xx)];
+      bg[y * w + x] = gw > 1 && gh > 1
+        ? g(y0, x0) * (1 - tx) * (1 - ty) + g(y0, x0 + 1) * tx * (1 - ty) + g(y0 + 1, x0) * (1 - tx) * ty + g(y0 + 1, x0 + 1) * tx * ty
+        : sm[0];
+    }
+  }
+  return bg;
+}
+
+function labelMask(mask, w, h, minN = 1) {
+  const label = new Int32Array(w * h).fill(-1), stack = new Int32Array(w * h), comps = [];
+  for (let i = 0; i < w * h; i++) {
+    if (!mask[i] || label[i] !== -1) continue;
+    const id = comps.length, px = [];
+    let sp = 0, minX = w, maxX = 0, minY = h, maxY = 0;
+    stack[sp++] = i; label[i] = id;
+    while (sp) {
+      const q = stack[--sp], x = q % w, y = (q / w) | 0;
+      px.push(q);
+      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (x > 0 && mask[q - 1] && label[q - 1] === -1) { label[q - 1] = id; stack[sp++] = q - 1; }
+      if (x < w - 1 && mask[q + 1] && label[q + 1] === -1) { label[q + 1] = id; stack[sp++] = q + 1; }
+      if (y > 0 && mask[q - w] && label[q - w] === -1) { label[q - w] = id; stack[sp++] = q - w; }
+      if (y < h - 1 && mask[q + w] && label[q + w] === -1) { label[q + w] = id; stack[sp++] = q + w; }
+    }
+    comps.push({ px, minX, maxX, minY, maxY });
+  }
+  return comps.filter((c) => c.px.length >= minN);
+}
+
+// Square-window erosion / dilation (separable, so fast at any size).
+function morph(mask, w, h, r, dilate) {
+  if (r < 1) return mask;
+  const tmp = new Uint8Array(w * h), out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    const pre = new Int32Array(w + 1);
+    for (let x = 0; x < w; x++) pre[x + 1] = pre[x] + (mask[row + x] ? 1 : 0);
+    for (let x = 0; x < w; x++) {
+      const a = Math.max(0, x - r), b = Math.min(w, x + r + 1), n = pre[b] - pre[a];
+      tmp[row + x] = dilate ? (n > 0 ? 1 : 0) : (n === b - a ? 1 : 0);
+    }
+  }
+  const pre = new Int32Array(h + 1);
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) pre[y + 1] = pre[y] + (tmp[y * w + x] ? 1 : 0);
+    for (let y = 0; y < h; y++) {
+      const a = Math.max(0, y - r), b = Math.min(h, y + r + 1), n = pre[b] - pre[a];
+      out[y * w + x] = dilate ? (n > 0 ? 1 : 0) : (n === b - a ? 1 : 0);
+    }
+  }
+  return out;
+}
+
+function fillHoles(mask, w, h) {
+  const out = new Uint8Array(w * h).fill(1), st = [];
+  const push = (i) => { if (!mask[i] && out[i]) { out[i] = 0; st.push(i); } };
+  for (let x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+  while (st.length) {
+    const q = st.pop(), x = q % w, y = (q / w) | 0;
+    if (x > 0) push(q - 1); if (x < w - 1) push(q + 1); if (y > 0) push(q - w); if (y < h - 1) push(q + w);
+  }
+  return out;
+}
+
+function kasa(pts) {
+  let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sz = 0, sxz = 0, syz = 0;
+  for (const [x, y] of pts) { const z = x * x + y * y; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; sz += z; sxz += x * z; syz += y * z; }
+  const sol = solve([[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, pts.length]], [-sxz, -syz, -sz]);
+  if (!sol) return null;
+  const cx = -sol[0] / 2, cy = -sol[1] / 2;
+  return { cx, cy, r: Math.sqrt(Math.max(0, cx * cx + cy * cy - sol[2])) };
+}
+// circle fit that ignores points off the circle (holes torn into a bullseye's edge)
+function robustCircle(pts, tolFrac = 0.04) {
+  if (pts.length < 8) return null;
+  let c = kasa(pts), keep = pts;
+  for (let it = 0; it < 5 && c; it++) {
+    const res = pts.map(([x, y]) => Math.abs(Math.hypot(x - c.cx, y - c.cy) - c.r));
+    const lim = Math.max(1.5, tolFrac * c.r, it < 2 ? 2.5 * median(res) : 0);
+    keep = pts.filter((_, i) => res[i] <= lim);
+    if (keep.length < 8) return null;
+    c = kasa(keep);
+  }
+  if (!c) return null;
+  const bins = new Uint8Array(36);
+  for (const [x, y] of keep) bins[Math.floor(((Math.atan2(y - c.cy, x - c.cx) + Math.PI) / (2 * Math.PI)) * 36) % 36] = 1;
+  return { ...c, inliers: keep.length / pts.length, cover: bins.reduce((a, b) => a + b, 0) / 36 };
+}
+
+// Ellipse through edge points: A x² + B xy + C y² + D x + E y = 1 (points centered first).
+function fitEllipse(pts, c0) {
+  const P = pts.map(([x, y]) => [x - c0[0], y - c0[1]]);
+  const N = [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]], v = [0, 0, 0, 0, 0];
+  for (const [x, y] of P) {
+    const r = [x * x, x * y, y * y, x, y];
+    for (let i = 0; i < 5; i++) { v[i] += r[i]; for (let j = 0; j < 5; j++) N[i][j] += r[i] * r[j]; }
+  }
+  const s = solve(N, v);
+  if (!s) return null;
+  const [A, B, C, D, E] = s;
+  const S = [[A, B / 2], [B / 2, C]];
+  const det = S[0][0] * S[1][1] - S[0][1] * S[1][0];
+  if (!(det > 0) || !(A > 0)) return null;
+  const cx = -(S[1][1] * D - S[0][1] * E) / (2 * det), cy = -(-S[1][0] * D + S[0][0] * E) / (2 * det);
+  const k = 1 + (S[0][0] * cx * cx + 2 * S[0][1] * cx * cy + S[1][1] * cy * cy);
+  const M = [S[0][0] / k, S[0][1] / k, S[1][1] / k];
+  const tr = M[0] + M[2], dd = M[0] * M[2] - M[1] * M[1], disc = Math.sqrt(Math.max(0, tr * tr / 4 - dd));
+  const l1 = tr / 2 + disc, l2 = tr / 2 - disc;
+  if (!(l2 > 0)) return null;
+  const theta = 0.5 * Math.atan2(2 * M[1], M[0] - M[2]); // direction of the short axis (largest eigenvalue)
+  return { cx: cx + c0[0], cy: cy + c0[1], M, a: 1 / Math.sqrt(l2), b: 1 / Math.sqrt(l1), theta };
+}
+function ellipseRes(e, x, y) {
+  const dx = x - e.cx, dy = y - e.cy;
+  const q = Math.sqrt(e.M[0] * dx * dx + 2 * e.M[1] * dx * dy + e.M[2] * dy * dy);
+  return (q - 1) * Math.sqrt(e.a * e.b);
+}
+
+// A coin lying on the paper: a solid, round patch that is not paper-colored,
+// about the expected size, and not flat printed ink. Its edge is traced along
+// lines out from its center and an ellipse is fitted, since a wrinkled sheet
+// or a slightly wrong sheet shape leaves the coin a little oval.
+export function findCoinEllipse(rect, colors, bg, diaIn, ppiGuess, excl) {
+  const { width: w, height: h, data } = rect;
+  const pY = colors.paper[0];
+  const Y = new Float32Array(w * h), m = new Uint8Array(w * h);
+  for (let i = 0, p = 0; i < w * h; i++, p += 4) {
+    const c = ycc(data[p], data[p + 1], data[p + 2]);
+    Y[i] = c[0];
+    const ch = Math.hypot(c[1] - colors.paper[1], c[2] - colors.paper[2]);
+    if (c[0] < 0.8 * bg[i] || (ch > 26 && c[0] < 0.95 * bg[i])) m[i] = 1;
+  }
+  let closed = morph(morph(m, w, h, 2, true), w, h, 2, false);
+  // (no hole filling: a printed circle line would fill into a disk)
+  // shave off thin print touching the coin (a circle line, writing)
+  const ro = Math.max(2, Math.round(Math.min(w, h) * 0.006));
+  closed = morph(morph(closed, w, h, ro, false), w, h, ro, true);
+  const want = ppiGuess ? diaIn * ppiGuess : null;
+  const cands = [];
+  for (const c of labelMask(closed, w, h, 60)) {
+    const bw = c.maxX - c.minX + 1, bh = c.maxY - c.minY + 1, d = Math.max(bw, bh);
+    if (want ? d < want * 0.6 || d > want * 1.5 : d < Math.min(w, h) * 0.03 || d > Math.min(w, h) * 0.35) continue;
+    if (Math.min(bw, bh) / d < 0.72) continue;
+    // filled area: span of each row
+    const lo = new Int32Array(bh).fill(1e9), hi = new Int32Array(bh).fill(-1);
+    let sy = 0, sy2 = 0, sc = 0, inkN = 0;
+    for (const q of c.px) {
+      const x = q % w, y = ((q / w) | 0) - c.minY;
+      if (x < lo[y]) lo[y] = x; if (x > hi[y]) hi[y] = x;
+      sy += Y[q]; sy2 += Y[q] * Y[q];
+      const p = q * 4, cc = ycc(data[p], data[p + 1], data[p + 2]), chq = Math.hypot(cc[1], cc[2]); sc += chq;
+      if (Y[q] < 0.25 * pY && chq < 11) inkN++;
+    }
+    if (inkN > 0.5 * c.px.length) continue; // mostly flat black: a printed dot, not a coin
+    let filled = 0; for (let y = 0; y < bh; y++) if (hi[y] >= 0) filled += hi[y] - lo[y] + 1;
+    const fill = filled / ((Math.PI / 4) * bw * bh);
+    if (fill < 0.85 || fill > 1.12) continue;
+    const n = c.px.length, mean = sy / n, sd = Math.sqrt(Math.max(0, sy2 / n - mean * mean)), chroma = sc / n;
+    // flat black print (a bullseye) is very dark, even and colorless; a coin is not
+    if (mean < 0.22 * pY && sd < 0.08 * pY && chroma < 12) continue;
+    const cx = (c.minX + c.maxX + 1) / 2, cy = (c.minY + c.maxY + 1) / 2;
+    if (excl && excl(cx, cy)) continue;
+    cands.push({ cx, cy, r: d / 2, d, score: want ? -Math.abs(d - want) / want : d });
+  }
+  cands.sort((a, b) => b.score - a.score);
+  const at = (x, y) => {
+    if (x < 0 || y < 0 || x >= w - 1 || y >= h - 1) return null;
+    const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * w + x0;
+    return Y[i] * (1 - fx) * (1 - fy) + Y[i + 1] * fx * (1 - fy) + Y[i + w] * (1 - fx) * fy + Y[i + w + 1] * fx * fy;
+  };
+  for (const cand of cands.slice(0, 4)) {
+    let e = { cx: cand.cx, cy: cand.cy, a: cand.r, b: cand.r, M: [1 / cand.r ** 2, 0, 1 / cand.r ** 2] };
+    let pts = [];
+    let ok = true;
+    for (let pass = 0; pass < 3 && ok; pass++) {
+      pts = [];
+      const step = 0.25;
+      for (let k = 0; k < 180; k++) {
+        const th = (k / 180) * Math.PI * 2, ux = Math.cos(th), uy = Math.sin(th);
+        // radius of the current ellipse in this direction
+        const q = Math.sqrt(e.M[0] * ux * ux + 2 * e.M[1] * ux * uy + e.M[2] * uy * uy), re = 1 / q;
+        const prof = [];
+        const lo = pass ? 0.85 : 0.7, hi = pass ? 1.15 : 1.3;
+        for (let t = re * lo; t <= re * hi; t += step) prof.push([t, at(e.cx + ux * t, e.cy + uy * t)]);
+        if (prof.length < 8 || prof.some((v) => v[1] == null)) continue;
+        let bestG = 0, bk = -1;
+        for (let j = 2; j < prof.length - 2; j++) {
+          const g = (prof[j + 2][1] - prof[j - 2][1]) / (4 * step);
+          if (g > bestG) { bestG = g; bk = j; }
+        }
+        if (bk < 0 || bestG < pY * 0.03) continue;
+        const gAt = (j) => (prof[j + 2][1] - prof[j - 2][1]) / (4 * step);
+        let off = 0;
+        if (bk > 2 && bk < prof.length - 3) { const g0 = gAt(bk - 1), g1 = gAt(bk), g2 = gAt(bk + 1), den = g0 - 2 * g1 + g2; if (den < 0) off = (0.5 * (g0 - g2)) / den; }
+        const tt = prof[bk][0] + off * step;
+        pts.push([e.cx + ux * tt, e.cy + uy * tt]);
+      }
+      if (pts.length < 80) { ok = false; break; }
+      let f = fitEllipse(pts, [e.cx, e.cy]);
+      if (!f) { ok = false; break; }
+      for (let it = 0; it < 2; it++) {
+        const res = pts.map(([x, y]) => Math.abs(ellipseRes(f, x, y)));
+        const lim = Math.max(1.2, 2.5 * median(res));
+        const keep = pts.filter((_, i) => res[i] <= lim);
+        if (keep.length < 80) { ok = false; break; }
+        pts = keep;
+        f = fitEllipse(pts, [f.cx, f.cy]);
+        if (!f) { ok = false; break; }
+      }
+      if (!ok) break;
+      e = f;
+    }
+    if (!ok) continue;
+    const r = Math.sqrt(e.a * e.b);
+    let ss = 0; for (const [x, y] of pts) ss += ellipseRes(e, x, y) ** 2;
+    const rms = Math.sqrt(ss / pts.length);
+    if (!(r > 8) || rms / r > 0.03 || e.a / e.b > 1.4) continue;
+    if (want && (2 * r < want * 0.6 || 2 * r > want * 1.5)) continue;
+    return { ...e, r, rms, n: pts.length };
+  }
+  return null;
+}
+
+// Map that turns the coin's ellipse into a circle of the same area: s·M^½.
+function roundingMap(e) {
+  const [m00, m01, m11] = e.M;
+  const tr = m00 + m11, dd = m00 * m11 - m01 * m01, disc = Math.sqrt(Math.max(0, tr * tr / 4 - dd));
+  const l1 = tr / 2 + disc, l2 = tr / 2 - disc;
+  // eigenvector for l1
+  let vx = m01, vy = l1 - m00;
+  if (Math.hypot(vx, vy) < 1e-12) { vx = 1; vy = 0; }
+  const L = Math.hypot(vx, vy); vx /= L; vy /= L;
+  const s = Math.pow(l1 * l2, -0.25), r1 = Math.sqrt(l1) * s, r2 = Math.sqrt(l2) * s;
+  // R diag(r1, r2) Rᵀ with R = [[vx, -vy], [vy, vx]]
+  const A = [vx * vx * r1 + vy * vy * r2, vx * vy * (r1 - r2), vx * vy * (r1 - r2), vy * vy * r1 + vx * vx * r2];
+  const dt = A[0] * A[3] - A[1] * A[2];
+  const Ai = [A[3] / dt, -A[1] / dt, -A[2] / dt, A[0] / dt];
+  return { A, Ai };
+}
+
+// Holes as bench photos show them: spots clearly darker than the paper around
+// them (or bench-colored). Thin print — circle lines, numbers, writing — is
+// shaved away by an opening a bit narrower than a hole; the coin and solid
+// bullseyes are cut out.
+function darkHoleMask(rect, colors, bg, rPx, coin, solidBulls) {
+  const { width: w, height: h, data } = rect;
+  const m = new Uint8Array(w * h);
+  const mg = Math.round(Math.min(w, h) * 0.012);
+  for (let y = mg; y < h - mg; y++)
+    for (let x = mg; x < w - mg; x++) {
+      const i = y * w + x, p = i * 4;
+      const c = ycc(data[p], data[p + 1], data[p + 2]);
+      const ch = Math.hypot(c[1] - colors.paper[1], c[2] - colors.paper[2]);
+      if (c[0] < 0.6 * bg[i] || (ch > 30 && c[0] < 0.85 * bg[i])) m[i] = 1;
+    }
+  const cut = (cx, cy, r) => {
+    for (let y = Math.max(0, Math.floor(cy - r)); y <= Math.min(h - 1, Math.ceil(cy + r)); y++)
+      for (let x = Math.max(0, Math.floor(cx - r)); x <= Math.min(w - 1, Math.ceil(cx + r)); x++)
+        if ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2 <= r * r) m[y * w + x] = 0;
+  };
+  if (coin) cut(coin.x, coin.y, coin.r * 1.22 + 3);
+  for (const b of solidBulls) cut(b.x, b.y, b.r + 1.5);
+  const ro = Math.max(1, Math.round(rPx * 0.28));
+  return morph(morph(m, w, h, ro, false), w, h, ro, true).map((v, i) => v & m[i]);
+}
+
+function blobsFromMask(mask, w, h) {
+  const blobs = [];
+  for (const c of labelMask(mask, w, h, 12)) {
+    const px = c.px, n = px.length;
+    let sx = 0, sy = 0;
+    for (const q of px) { sx += q % w; sy += (q / w) | 0; }
+    const cx = sx / n, cy = sy / n;
+    let sxx = 0, syy = 0, sxy = 0;
+    for (const q of px) { const dx = (q % w) - cx, dy = ((q / w) | 0) - cy; sxx += dx * dx; syy += dy * dy; sxy += dx * dy; }
+    sxx /= n; syy /= n; sxy /= n;
+    const tr = sxx + syy, det = sxx * syy - sxy * sxy;
+    const disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+    const l1 = tr / 2 + disc, l2 = Math.max(1e-6, tr / 2 - disc);
+    const a = 2 * Math.sqrt(l1), b = 2 * Math.sqrt(l2);
+    blobs.push({ id: blobs.length, px, area: n, cx: cx + 0.5, cy: cy + 0.5, sxx, syy, sxy, ratio: b / a, fill: n / (Math.PI * a * b), eqDia: 2 * Math.sqrt(n / Math.PI), minX: c.minX, maxX: c.maxX, minY: c.minY, maxY: c.maxY, semiMinor: b });
+  }
+  return blobs;
 }

@@ -1,5 +1,5 @@
 // Keeps the app working with no signal once it has been opened once.
-const VERSION = "rata-scoring-11";
+const VERSION = "rata-scoring-12";
 const SHELL = ["./", "index.html", "styles.css", "config.js", "app.js", "store.js", "engine.js", "worker.js", "rosterfmt.js", "organizer.html", "RATA_Organizer_Template.xlsx", "manifest.webmanifest", "icon.svg", "icon-192.png", "icon-512.png"];
 const LIBS = [
   "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js",

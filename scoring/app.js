@@ -157,7 +157,7 @@ function viewEventForm(ev) {
     <label class="f"><span>Event name</span><input type="text" id="evName" value="${esc(ev.name || "")}" placeholder="e.g. Fall Camporee 2026"></label>
     <div class="row">
       <label class="f"><span>Date</span><input type="date" id="evDate" value="${esc(ev.date || "")}"></label>
-      <label class="f"><span>Shots per group</span><input type="number" id="evShots" min="1" max="20" value="${ev.shotsPerGroup || 5}"></label>
+      <label class="f"><span>Shots per group</span><input type="number" id="evShots" min="1" max="30" value="${ev.shotsPerGroup || 5}"></label>
     </div>
     <label class="f"><span>Location</span><input type="text" id="evLoc" value="${esc(ev.location || "")}" placeholder="e.g. Knox Scout Reservation"></label>
     <label class="f"><span>Type of event</span><select id="evKind">
@@ -382,7 +382,7 @@ function viewQuick() {
   const ev = quickEvent();
   return `<h1>Quick measure</h1>
     <p class="muted">Measure a target outside an event. Nothing is saved or shared.</p>
-    <div class="card"><label class="f"><span>Shots per group</span><select id="quickShots">${[3, 4, 5, 10].map((n) => `<option value="${n}" ${n === ev.shotsPerGroup ? "selected" : ""}>${n}</option>`).join("")}</select></label></div>
+    <div class="card"><label class="f"><span>Shots per group</span><input type="number" id="quickShots" min="1" max="30" step="1" inputmode="numeric" value="${ev.shotsPerGroup}"></label></div>
     ${viewGroupScoring(ev, QUICK_DISC)}`;
 }
 
@@ -433,9 +433,10 @@ function viewGroupScoring(ev, d) {
   const a = S.a;
   if (!a) {
     h += `<div class="card"><h2>Take the photo</h2>
-      <ol class="steps small"><li>Take the target down and lay it flat on the bench, with bench showing on every side. Keep it on solid wood, <b>not across a gap between boards</b>: a hole over a gap looks black and can be missed.</li>
+      <ol class="steps small"><li>Take the target down and lay it flat <b>right on the wood bench</b>, not on another target or sheet of paper: the holes need to show dark. Keep it on solid wood, <b>not across a gap between boards</b>.</li>
       <li>${coinChoice() ? `Lay a <b>${coinName(coinChoice())}</b> flat on a <b>blank, white part of the paper</b>, away from the bullseyes and holes.` : "No coin this time: the scale comes from the holes or the sheet size."}</li>
-      <li>Fit the whole sheet in the photo, all four corners and the coin. An angle is fine.</li>
+      <li>Best: the whole sheet in the photo, all four corners and the coin. An angle is fine.</li>
+      <li>Close-up of one group: fine with the ${coinChoice() ? coinName(coinChoice()) : "coin"} next to the group. Hold the phone flat over the paper.</li>
       <li>Good light, no shadow from your phone across the holes.</li></ol>
       <label class="btn primary big block" style="margin-top:12px">Take photo<input type="file" accept="image/*" capture="environment" id="camIn" class="hide"></label>
       <label class="btn block" style="margin-top:8px">Choose a saved photo<input type="file" accept="image/*" id="fileIn" class="hide"></label>
@@ -588,7 +589,7 @@ function afterRender() {
   on("qrIn", "change", (e) => e.target.files[0] && importQr(e.target.files[0]));
   on("xlsIn", "change", (e) => e.target.files[0] && importXlsx(e.target.files[0]));
   on("fileIn", "change", (e) => e.target.files[0] && startPhoto(e.target.files[0]));
-  on("quickShots", "change", (e) => { St.setSetting("quickShots", Number(e.target.value)); if (S.a?.photo) rerun(); else render(); });
+  on("quickShots", "change", (e) => { const n = Math.round(Number(e.target.value)); if (!(n >= 1 && n <= 30)) { e.target.value = quickEvent().shotsPerGroup; return; } St.setSetting("quickShots", n); if (S.a?.photo) rerun(); else render(); });
   on("coinSel", "change", (e) => { St.setSetting("coin", e.target.value); if (S.a?.photo) rerun(); else render(); });
   on("calSel", "change", (e) => { S.caliberId = e.target.value; if (S.a?.photo) rerun(); else render(); });
   on("sheetSel", "change", (e) => { const cur = St.settings().sheet || {}; St.setSetting("sheet", { ...cur, id: e.target.value }); if (S.a?.photo && e.target.value !== "custom") rerun(); else render(); });
@@ -924,7 +925,7 @@ const actions = {
     e.name = $("#evName").value.trim();
     e.date = $("#evDate").value;
     e.location = $("#evLoc").value.trim();
-    e.shotsPerGroup = Math.max(1, Math.min(20, Number($("#evShots").value) || 5));
+    e.shotsPerGroup = Math.max(1, Math.min(30, Number($("#evShots").value) || 5));
     e.kind = $("#evKind").value;
     if (!e.name) return toast("Give the event a name.");
     const saved = St.saveEvent(e);
