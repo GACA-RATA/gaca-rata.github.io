@@ -413,7 +413,7 @@ function viewGroupScoring(ev, d) {
     <label class="f"><span>Target sheet size</span><select id="sheetSel">${SHEETS.map((s) => `<option value="${s.id}" ${s.id === sh.id ? "selected" : ""}>${s.label}</option>`).join("")}</select></label></div>
     ${sh.id === "custom" ? `<div class="row"><label class="f"><span>Width (in)</span><input type="number" step="0.01" id="shW" value="${sh.w || ""}"></label><label class="f"><span>Height (in)</span><input type="number" step="0.01" id="shH" value="${sh.h || ""}"></label></div>` : ""}
     <label class="f"><span>Coin on the paper</span><select id="coinSel">${COIN_CHOICES.map(([id, l]) => `<option value="${id}" ${id === coinChoice() ? "selected" : ""}>${l}</option>`).join("")}</select></label>
-    <p class="small muted">The scale comes from the size of clean ${esc(cal.label)} holes, or the sheet size when every hole is torn together. A coin lying on the paper is measured too, so the two can be compared.</p>
+    <p class="small muted">The scale comes from the size of clean ${esc(cal.label)} holes, or the sheet size when every hole is torn together. When a coin lying on the paper is found, it sets the scale instead, and the hole/sheet result is shown beside it for comparison.</p>
   </div>`;
   const a = S.a;
   if (!a) {
@@ -652,7 +652,7 @@ async function rerun(extra = {}) {
     caliberIn: cal.diaIn,
     holeFactor: holeFactor(cal.id),
     coin: coinChoice() || null,
-    scaleFrom: a.scaleFrom || "base",
+    scaleFrom: a.scaleFrom || "coin", // the quarter sets the scale when it's found; holes/sheet otherwise
     shotsPerGroup: ev.shotsPerGroup || 5,
     sheet: sh.w > 0 && sh.h > 0 ? { w: sh.w, h: sh.h } : null,
     ...extra,
