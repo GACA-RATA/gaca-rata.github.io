@@ -53,6 +53,14 @@ export function saveEvent(ev) {
 export function listEvents() {
   return Object.values(db.events).filter((e) => !e.deleted).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
 }
+// A test or mistaken event: marked deleted (with its participants and scores) so the delete syncs to every phone.
+export function deleteEvent(id) {
+  const ev = db.events[id];
+  if (!ev) return;
+  for (const p of Object.values(db.people)) if (p.eventId === id && !p.deleted) { p.deleted = true; put("people", p); }
+  for (const sc of Object.values(db.scores)) if (sc.eventId === id && !sc.deleted) { sc.deleted = true; put("scores", sc); }
+  ev.deleted = true; put("events", ev);
+}
 export function savePerson(p) {
   if (!p.id) p.id = uid();
   p.type = "person";

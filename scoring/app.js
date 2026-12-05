@@ -44,7 +44,7 @@ function toast(msg) {
   toast.t = setTimeout(() => t.classList.remove("show"), 2600);
 }
 const eventLink = (ev) => `${location.origin}${location.pathname}?event=${encodeURIComponent(ev.id)}`;
-const activeEvent = () => St.data().events[St.settings().activeEvent] || null;
+const activeEvent = () => { const e = St.data().events[St.settings().activeEvent]; return e && !e.deleted ? e : null; };
 // New phones start on today's event (or the most recent one) instead of an empty screen.
 function ensureEvent() {
   const want = St.settings().pendingEvent;
@@ -331,6 +331,10 @@ function viewShare(ev) {
   <div class="card ${ev.locked ? "soft" : ""}"><h2>${ev.locked ? "Scoring is locked" : "Final results"}</h2>
     <p class="small muted">${ev.locked ? "Scores for this event can't be added, changed or deleted on any phone. Unlock only if a score has to be fixed." : "When scoring is done, lock the event so nothing changes after results are printed. It locks on every phone after they sync."}</p>
     <button class="btn ${ev.locked ? "" : "dark"}" data-act="toggleLock">${ev.locked ? "Unlock scoring" : "Lock scoring"}</button>
+  </div>
+  <div class="card"><h2>Delete this event</h2>
+    <p class="small muted">${ev.locked ? "Unlock scoring first. A locked event holds final results." : "For a test or a mistake. The event, its participants and its scores disappear from every phone after they sync."}</p>
+    <button class="btn" data-act="deleteEvent" ${ev.locked ? "disabled" : ""}>Delete event</button>
   </div>`;
 }
 
@@ -989,6 +993,16 @@ const actions = {
     const t = $("#evLink").textContent;
     try { await navigator.clipboard.writeText(t); toast("Link copied"); }
     catch { const r = document.createRange(); r.selectNodeContents($("#evLink")); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); toast("Link selected. Copy it from the menu."); }
+  },
+  deleteEvent: (el) => {
+    const ev = activeEvent();
+    if (!ev || ev.locked) return;
+    if (!confirmTap(el, `Tap again to delete ${esc(ev.name)}`)) return;
+    St.deleteEvent(ev.id);
+    St.setSetting("activeEvent", null);
+    S.editEvent = false; S.a = null;
+    ensureEvent(); render(); doSyncSoon();
+    toast("Event deleted.");
   },
   toggleLock: (el) => {
     const ev = activeEvent();
